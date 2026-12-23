@@ -22,7 +22,7 @@ English · [简体中文](README.zh-CN.md)
   <img alt="Redis" src="https://img.shields.io/badge/Redis-7-DC382D?logo=redis&logoColor=white">
   <img alt="Prometheus" src="https://img.shields.io/badge/Prometheus_client-0.21.1-E6522C?logo=prometheus&logoColor=white">
   <img alt="uv" src="https://img.shields.io/badge/uv-locked-DE5FE9?logo=uv&logoColor=white">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-182_passed-2ea44f">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-514_passed-2ea44f">
   <br>
   <img alt="tau2-bench retail pass^1" src="https://img.shields.io/badge/%CF%84%C2%B2--bench_retail-pass%5E1_0.822-22c55e">
   <img alt="Unconfirmed writes" src="https://img.shields.io/badge/unconfirmed_writes-0%2F503-22c55e">
@@ -68,16 +68,14 @@ A built-in [web console](#%EF%B8%8F-web-console) shows every turn as it happens:
 
 ## ✨ Highlights
 
-- **🔐 Two-phase writes, enforced by the server.** The first call of any write tool only prepares and displays pending details. An identical call after the customer confirms in a *later* message executes it. A structured classifier judges the confirmation from the real user message; execution re-checks display state, identical arguments, a data fingerprint and single use. Model output, summaries, client `user_id` and intent labels can never authorize a write.
-- **🧵 Recoverable LangGraph workflow.** SQLite checkpoints plus Interrupt/Resume let a conversation wait for confirmation across turns and even across service restarts. Changed details require a fresh confirmation; uncertain writes are never blindly replayed.
-- **🤝 On-demand multi-agent collaboration.** General, technical, billing and escalation roles share one hook-based agent loop. Only the primary role may bind identity, call write tools or record a handoff; supporting roles are read-only.
-- **🛠️ A real MCP tool boundary.** Tools run in a stdio MCP subprocess with server-side identity, ownership, transaction, deduplication and unknown-result protection. Business semantics are ported from the official τ² tools, and reference replays match the official database hash.
-- **🧠 Compiled context.** An append-only log of every message, rendered per role with a stable prefix first and the per-turn state snapshot last (friendly to provider prefix caching, 86.5% input cache hits). Over budget, old tool results become re-queryable references and earlier turns an anchored summary, both persisted.
-- **📚 Policy as on-demand skills.** Each action section of the fixed policy becomes a skill. The prompt lists only names and descriptions; write tools stay locked by a hook until the agent loads the matching skill with `load_skill`.
-- **📝 Request checklist.** Each turn the model proposes the changes the customer asked for; code checks quotes verbatim and derives progress only from business events. Before a transfer to a human with handleable requests still open, the agent reminds the customer once.
-- **🛡️ Pre-publish check and response guard.** Drafts are checked against current order facts, items, amounts and session events; problems return as structured feedback for one rewrite, and the publish guard stays as the last line.
-- **🖥️ Live web console.** Chat on the left, the sandbox database in the middle, and the agent's path on the right: the LangGraph skeleton lights up as the turn walks it, and every node, model call, tool call and guard check opens to its prompt, output, tokens and cost. Each write shows up as a field-level before → after diff. Recorded sessions replay offline with no model calls.
-- **📊 Built-in evaluation harness.** One command runs the official τ² user simulator and DB/NL scoring with per-session databases, a shared cost ledger, resumable runs, paired task-bootstrap comparisons and trace viewing.
+- **🔐 Two-phase writes & deterministic validation, enforced by the server.** The first call of any write tool only prepares and displays pending details with deterministic counts and financial totals. An identical call after the customer confirms in a *later* message executes it. A structured classifier categorizes confirmations (`unconditional_approve`, `param_change`, `explicit_reject`, `conditional_approve`, `clarification_question`) from the real user message; execution re-checks display state, identical arguments, a data fingerprint and single-use `op_id`. Payment scope isolation separates standalone `modify_payment` goals from ancillary price-difference or refund-destination preferences. Model output, summaries, client `user_id` and intent labels can never authorize a write.
+- **🧵 Recoverable LangGraph workflow & idempotent transactions.** SQLite checkpoints plus Interrupt/Resume let conversations wait for confirmation across turns and service restarts. Changed details invalidate only the affected pending operation; `action_operations` uniqueness and optimistic version checks prevent duplicate or stale writes, and uncertain tool results are never blindly replayed.
+- **🔁 Semantic livelock detection & graduated execution governance.** A deterministic `O(W)` sliding-window detector computes semantic operation fingerprints stripped of rotating `op_id`s, catching repeated preparations and period-2/3 oscillations. A four-stage state machine (`normal → clarify → bounded_recovery → safe_close_and_handoff`) with context-aware recovery and SQLite restart persistence prevents runaway loops without bypassing two-phase confirmation.
+- **🤝 On-demand multi-agent collaboration & real MCP tool boundary.** General, technical, billing and escalation roles share a hook-based agent loop with tiered read/state round budgets. Only the primary role may bind identity, call write tools or record a handoff; supporting roles are read-only. Tools run in a stdio MCP subprocess with server-side identity, ownership and transaction checks.
+- **🧠 Prefix-cache-aware context orchestration & write-invalidated read cache.** An append-only log compiles per role with stable prefixes first, deterministic payload projection (`compact_catalog` with on-demand `include_unavailable=true`, `compact_prepare` preserving verbatim `display_text`), structured `tool_facts` retention, and a `32K / 70%` hysteresis safety watermark. A process-local `ScopedReadCache` (read-only allowlist, tenant/session/identity keys, 64-stripe singleflight coalescing, bounded LRU/metadata eviction, write-epoch/SQLite-revision checks and cross-order gift-card balance invalidation) deduplicates backend reads while remaining decoupled from context pruning (hits return complete semantic payloads by default).
+- **💸 Fixed-stage model routing & hard SQLite budget ledger.** `StageModelRouting` routes auxiliary `plan` and `intent` stages to an economical model with a single primary fallback while sharing one cross-process SQLite ledger (`pricing_digest` verified, upper-bound pre-reservation, exact usage settlement, conservative upper-bound billing on failures).
+- **📚 Policy as on-demand skills & pre-publish guard.** Policy sections load on demand via `load_skill` before write tools unlock; drafts are checked against live order facts and session events for one structured revision, with the publish guard as the last line.
+- **🖥️ Live web console & reproducible evaluation harness.** Watch conversations, field-level sandbox DB diffs and LangGraph execution traces live (or replay offline), and run paired $\tau^2$-bench evaluations with task-bootstrap gates, failure attribution and stability audits.
 
 ## 📈 Evaluation results
 
@@ -103,18 +101,20 @@ A built-in [web console](#%EF%B8%8F-web-console) shows every turn as it happens:
 
 </details>
 
-### Progress over development
+### Progress over development & empirical boundaries
 
-Each change was paired with the previous version on fixed small suites (same tasks and seeds, task-bootstrap 95% CI) before the final full runs:
+Each major change was evaluated on fixed paired suites, offline replays, or targeted live A/B runs. Results below strictly separate historical baseline runs, dev-set routing runs, offline replays and small-scale live paired diagnostics—**this integrated branch has not been re-run on the full 114 × 3 benchmark, so historical full-benchmark scores must not be attributed to it directly**:
 
-| Change | Suite | Before → After |
+| Mechanism / Change | Scope & Evidence Type | Observed Result |
 | --- | --- | --- |
-| Compiled full-history context + guard checks against live order records | τ-mini (40 stratified tasks) | 0.65 → 0.79 |
-| Recap claims checked against all session events | τ-mini | 0.725 → 0.90 |
-| Pre-publish check and one revision | English adversarial holdout (19 tasks) | 0.684 → 1.00 |
-| No dead-ends on calls that never ran + request checklist | Full τ² retail | 0.781 → **0.822** (pass^3 0.614 → 0.667) |
+| Baseline compiled context, guards, checklist & skills (main baseline `2026-11-04`) | Full τ² retail (114 × 3 = 342 live sessions) | `pass^1` 0.781 → **0.822** (`pass^3` 0.614 → 0.667); **0/503** unconfirmed/duplicate writes |
+| Fixed-stage routing (`plan`/`intent` with single primary fallback) | Fixed dev-set live paired run | **-18.52%** unit cost with verified `pricing_digest` parity |
+| Semantic livelock detector & graduated recovery | Offline replay of **684** recorded sessions + local microbenchmark (`W=8`) | Faulty 41-turn loop converged to turn-5 detection / turn-7 safe closure (repeated prepares **38 → 2**); **0** hard false positives across **580** successful sessions; `12.6 µs` P50 (`2.0 KB` state) |
+| Payment scope isolation & context engineering diagnostics | Live 24-task AB/BA paired run (48 sessions, `deepseek-flash`) | Live `Task 72` scope gating verified; **0/104** unsafe writes; persisted session-state payload **-35.3%** and `roles` mean input per call **-7.67%** (-12.10% on long tasks), **but total ledger spend rose +16.10%** due to multi-role prefix-cache drops, an empty-summary `cached_ref` retry bug, and conservative upper-bound ledger reservation on an upstream HTTP 503 (not a provider penalty) |
 
-Negative results are kept too: enabling model thinking, the temporal fact ledger, claim-level guard checks, a variant-filter tool and self-evolved skill candidates showed no significant gain (or regressed) and are off by default or not shipped.
+**Negative results and selective integration discipline are kept explicitly:**
+- Enabling model thinking, temporal `task_facts`, aggressive `12K` history compaction (which broke prefix caching in 341-session offline ablation), aggressive `fact_refs` pruning, and empty-summary `cached_ref` substitutions either showed no gain or regressed end-to-end cost/reliability and are **off by default or excluded**.
+- Backend read caching (`ScopedReadCache`) is decoupled from model context pruning (returning complete semantic payloads on hit by default), and end-to-end API cost reduction from context engineering is **not** claimed.
 
 ## 🏗️ Architecture
 
@@ -173,8 +173,11 @@ sequenceDiagram
 | Intent and routing | Rule priorities, structured LLM classification and multi-source fusion; six retail intents mapped to four roles | Classification never binds identity or authorizes a transaction |
 | Optional semantic gate | Qwen3 embeddings + ridge-regression head, gated by score, margin, reference similarity and task state | Scores are not correctness probabilities; needs external calibrated artifacts |
 | Hybrid retrieval | ChromaDB Dense, BM25 (k1=1.2, b=0.75), equal-weight RRF (k=60), local Qwen3-Reranker in a separate process | Knowledge explains policy; it never establishes business state |
-| Transactions | prepare → display unchanged details → per-turn confirmation → identical call executes; fingerprint, dedup, events, checkpoints | Withdrawing pending details is not cancelling an order; unknown results are not retried blindly |
-| Context compilation | Full message log per role; state snapshot last; persisted reference/summary compaction; usage-calibrated token estimates | History informs the model only; `RETAIL_CONTEXT_MODE=window` keeps the old two-turn window |
+| Transactions | prepare → display unchanged details → per-turn confirmation → identical call executes; fingerprint, dedup, events, turn-scoped `WriteScope`/`verified_operations` reconciliation & write-turn `sync` checkpoints | Withdrawing pending details is not cancelling an order; unknown results reconcile read-only and are never replayed blindly |
+| Livelock & scope guard | `agents/retail_livelock.py` (`O(W)` fingerprint window, 4-stage recovery, SQLite state) & `agents/retail_state_guard.py` (5-way payment scope + write dependencies) | Advisory governance only; never replaces `op_id` idempotency or user confirmation |
+| Read-only cache | `memory/read_cache.py` (`ScopedReadCache`: read-only allowlist, 64-stripe singleflight per lock domain, monotonic-floor bounded LRU/metadata, write-epoch/revision & gift-card invalidation) | Process-local; singleflight applies within sync threads or within one event loop (not cross-mode); decoupled from context pruning (full payload returned by default); never caches writes or authorization |
+| Staged model routing & ledger | `agents/retail_routing.py` (`plan`/`intent` routing + single fallback) & `evaluation/retail_ledger.py` (SQLite reserve/settle + `pricing_digest`) | Budget ledger is a conservative client-side guard, not a provider invoice |
+| Context compilation | Full message log per role; state snapshot last; `32K / 70%` hysteresis safety watermark; deterministic `compact_catalog`/`compact_prepare`; `tool_facts` retention | History informs the model only; `RETAIL_CONTEXT_MODE=window` keeps the old two-turn window |
 | On-demand skills | Policy split by section into `skills/retail-*`; the split concatenates back to the original text | Skills provide text only; `RETAIL_SKILL_MODE=inline` keeps the whole policy in the prompt |
 | Request checklist | Model-proposed items with verbatim quotes and order ids validated by code; progress from business events | Drives reminders and routing only; an insisting customer is still transferred |
 | Response guard | Checks owned-order facts, items, amounts and events; asks specific questions when verification fails | Limited predicates, not a full semantic audit of free text |
@@ -348,24 +351,25 @@ Real model calls cost money — always set a budget and run a small pilot first.
 ## 📂 Project layout
 
 ```text
-api/          FastAPI app and CLI entry
-agents/       Roles, agent loop and hooks, LangGraph workflow, confirmation, guard, checklist
-core/         Context engine, intent recognition, semantic routing, skill loader
-mcp_tools/    stdio MCP server/client, retail store and domain, retrieval, Qwen adapters
-memory/       Conversation memory and temporal fact ledger
-monitor/      Performance monitoring and Prometheus metrics
-evaluation/   τ² bridge, evaluation harness, metrics, ledger, asset preparation
+api/          FastAPI app, CLI entry and SSE web console
+agents/       Roles, hook loop, LangGraph workflow, confirmation, guard, checklist, routing, livelock & scope guards
+core/         Context engine (32K/70% hysteresis), intent recognition, semantic routing, skill loader
+mcp_tools/    stdio MCP server/client, retail store/domain, payload compaction, retrieval, Qwen adapters
+memory/       Conversation memory, scoped tool_facts, write-invalidated ScopedReadCache
+monitor/      Performance monitoring, live event spans and Prometheus metrics
+evaluation/   τ² bridge, resumable harness, paired bootstrap compare, failure diagnosis, stability, SQLite ledger
 skills/       Runtime business skills (policy sections + procedures)
-tests/        Offline tests without private datasets
+tests/        Offline tests without private datasets or paid API calls
 web/          React web console and built-in replays
 ```
 
 ## ⚠️ Scope and limitations
 
-- No real payments, refunds, email, shipping labels or live agents — everything runs in a local sandbox.
-- The API has no production authentication/RBAC and its CORS targets local use; do not expose it to the public internet.
-- Guard predicates are limited and do not verify every natural-language claim; memory is never an authorization source.
-- Remaining τ² failures are mostly multi-action reasoning, recalling stale tool results, and user-simulator drift.
+- **Local research sandbox only**: No real payments, refunds, email, shipping labels or live agents; not deployed to production.
+- **No production auth/RBAC**: The API and CORS settings target local use; do not expose to the public internet.
+- **Known cost & prefix-cache boundary**: Multi-agent role switches (`billing` ↔ `general`/`technical`) rewrite historical tool-use blocks when tool scopes differ, causing provider prefix-cache drops on long sessions; end-to-end context cost reduction is not claimed.
+- **Process-local cache scope**: `ScopedReadCache` is process-local (with SQLite revision checks across instances); horizontal scaling requires sticky session routing or an external version store.
+- **Evaluation & heuristic bounds**: Guard predicates and livelock recovery cues are bounded heuristics rather than full semantic verification; small paired runs (e.g. 24 tasks) are diagnostic only and cannot prove full-benchmark accuracy parity.
 
 ## 🤝 Contributing
 

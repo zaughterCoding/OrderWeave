@@ -52,6 +52,40 @@ class SameTurnExecutionHook(LoopHook):
             ctx.state["prepared"] = True
 
 
+class LivelockPrepareHook(LoopHook):
+    name = "livelock_prepare"
+    advisory = True
+
+    def pre_tool(self, ctx, name, args):
+        from agents.retail_livelock import semantic_op_fingerprint
+        from mcp_tools.retail_domain import WRITE_KINDS, canonical_args, DomainError
+        from mcp_tools.retail_store import RetailStoreError
+
+        req = ctx.req
+        detector = getattr(req, "detector", None)
+        if not detector or name not in WRITE_KINDS or is_execution_attempt(name, args, req.retail_pending):
+            return None
+        kind = WRITE_KINDS[name]
+        try:
+            params = canonical_args(kind, args)
+            user, base = req.prepare_version(req.user_id, req.conv_id, kind, params)
+        except (DomainError, RetailStoreError):
+            return None  # leave validation errors to the tool
+        version = [user, req.write_count, base]
+        fp = semantic_op_fingerprint(req.user_id, req.conv_id, user, kind,
+                                     params.get("order_id") or f"user:{user}", params, version)
+        reason = detector.check_prepare_allowed(req.livelock, fp, version)
+        if reason:
+            req.livelock_block = (fp, reason)
+            return (f"Repeated {kind} details. Explain the policy and resolve the concern first. "
+                    "Ask whether to keep these terms, change details or stop. Do not retry now."
+                    if _en(ctx) else f"{kind} 详情重复。请解释政策，询问保留条件、修改参数或停止，本轮不要重试。")
+        if fp == req.livelock.get("fp") and req.livelock.get("recover"):
+            req.recovery_attempt = True
+            req.livelock["recover"] = False
+        return None
+
+
 class PrimaryOnlyHook(LoopHook):
     """多 Agent 下只有本请求主执行角色可以绑定身份、写入或记录交接。"""
 
@@ -123,6 +157,28 @@ class SkillGateHook(LoopHook):
                 loaded.append(result["skill"])
 
 
+class OperationDependencyHook(LoopHook):
+    name = "operation_dependency"
+    advisory = True
+
+    def pre_tool(self, ctx, name, args) -> Optional[str]:
+        if name not in RETAIL_WRITE_TOOLS or not args.get("order_id"):
+            return None
+        if is_execution_attempt(name, args, ctx.req.retail_pending):
+            return None
+        from agents.retail_state_guard import check_prepare_dependency
+
+        seen = set(getattr(ctx.req, "plan_dependency_nudged", None) or ())
+        seen.update(ctx.state.get("plan_dependency_nudged", ()))
+        signature, feedback = check_prepare_dependency(
+            name, args, getattr(ctx.req, "retail_plan", None) or [],
+            getattr(ctx.req, "retail_orders_by_id", None), seen, english=_en(ctx))
+        if signature:
+            seen.add(signature)
+            ctx.state["plan_dependency_nudged"] = ctx.req.plan_dependency_nudged = sorted(seen)
+        return feedback
+
+
 class OpenRequestsHandoffHook(LoopHook):
     """仍有可办理的请求时，转人工前先提醒一次；同一组请求已提醒过、用户仍坚持时放行。
 
@@ -183,16 +239,16 @@ class PublishCheckHook(LoopHook):
 
 
 def single_agent_hooks():
-    return [SkillGateHook(), SameTurnExecutionHook(), OpenRequestsHandoffHook(), ConfirmationStopHook(),
+    return [SkillGateHook(), OperationDependencyHook(), SameTurnExecutionHook(), LivelockPrepareHook(), OpenRequestsHandoffHook(), ConfirmationStopHook(),
             PublishCheckHook()]
 
 
 def role_hooks():
     # 顺序即拒绝优先级：未知结果最先，其次跨轮执行，再角色权限；清单提醒只在其余检查通过后生效。
-    return [UnknownResultHook(), SameTurnExecutionHook(), PrimaryOnlyHook(), SkillGateHook(),
+    return [UnknownResultHook(), SameTurnExecutionHook(), LivelockPrepareHook(), PrimaryOnlyHook(), SkillGateHook(), OperationDependencyHook(),
             OpenRequestsHandoffHook(), ConfirmationStopHook(), WriteStateHook(), PublishCheckHook()]
 
 
-__all__ = ["UnknownResultHook", "SameTurnExecutionHook", "PrimaryOnlyHook", "ConfirmationStopHook",
-           "WriteStateHook", "SkillGateHook", "OpenRequestsHandoffHook", "PublishCheckHook", "REVISABLE",
+__all__ = ["LivelockPrepareHook", "UnknownResultHook", "SameTurnExecutionHook", "PrimaryOnlyHook", "ConfirmationStopHook",
+           "WriteStateHook", "SkillGateHook", "OperationDependencyHook", "OpenRequestsHandoffHook", "PublishCheckHook", "REVISABLE",
            "single_agent_hooks", "role_hooks"]

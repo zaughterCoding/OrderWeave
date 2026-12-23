@@ -14,6 +14,11 @@ from core.llm_utils import extract_text_content
 
 logger = logging.getLogger(__name__)
 
+CONFIRMATION_CATEGORIES = (
+    "unconditional_approve", "explicit_reject", "param_change",
+    "conditional_approve", "clarification_question", "ambiguous",
+)
+
 _SYSTEM = """You decide whether a retail customer's latest message explicitly approves carrying out pending actions exactly as they were shown.
 
 Approve an action only when the latest message clearly accepts those shown details and tells the agent to go ahead now (for example "yes", "yes please proceed", "confirm", "go ahead with the cancellation"). An approval may also ask for information that does not change the details (timing, fees, notifications, next steps); it is still an approval.
@@ -22,7 +27,8 @@ The approval must accept the details shown in this conversation. Do not approve 
 When several actions are pending, approve only the ones the message clearly covers; a plain "yes" approves all of them only if the previous agent message asked to confirm all of them together.
 Words that merely name the action (cancel, change, exchange, modify, return) inside an approval are part of the approval, not a refusal.
 
-Return only JSON: {"decisions": [{"op_id": "...", "approved": true or false, "reason": "short reason"}]} with one entry per pending action."""
+Classify each action: param_change for any requested revision, explicit_reject for declining the action, conditional_approve for assent subject to a prerequisite or doubt, clarification_question for asking before deciding, unconditional_approve for clear approval as above, ambiguous otherwise (including claimed prior consent). Only unconditional_approve is approved. Give a brief reason in the customer's language.
+Return only JSON with one entry per pending action: {"decisions": [{"op_id": "...", "category": "...", "approved": true or false, "reason": "..."}]}"""
 
 
 async def classify_confirmations(client: Any, model: str, message: str, previous_reply: str,
@@ -30,13 +36,14 @@ async def classify_confirmations(client: Any, model: str, message: str, previous
     """返回每个待确认动作的判定；调用或解析失败返回 None。"""
     if not pending or client is None:
         return None
+    # Fixed schema order is part of the routing contract.
     payload = {"pending_actions": [{"op_id": p["op_id"], "details": p.get("display_text", "")} for p in pending],
                "previous_agent_message": str(previous_reply or "")[-2000:],
                "latest_customer_message": str(message or "")[:2000]}
     try:
         response = await client.messages.create(
             model=model, max_tokens=max_tokens, temperature=0.0, system=_SYSTEM,
-            messages=[{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}])
+            messages=[{"role": "user", "content": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))}])
         if getattr(response, "stop_reason", "end_turn") != "end_turn":
             return None
         text = extract_text_content(response.content)
@@ -53,9 +60,14 @@ async def classify_confirmations(client: Any, model: str, message: str, previous
     result = []
     for item in decisions if isinstance(decisions, list) else []:
         if isinstance(item, dict) and item.get("op_id") in known:
-            result.append({"op_id": item["op_id"], "approved": item.get("approved") is True,
+            category = item.get("category")
+            if category not in CONFIRMATION_CATEGORIES:
+                category = "unconditional_approve" if item.get("approved") is True else "ambiguous"
+            result.append({"op_id": item["op_id"], "category": category,
+                           "approved": category == "unconditional_approve",
                            "reason": str(item.get("reason") or "")[:300]})
     # 漏判的动作按未确认处理，不能默认批准。
     covered = {r["op_id"] for r in result}
-    result += [{"op_id": op, "approved": False, "reason": "not covered by the classifier"} for op in known - covered]
+    result += [{"op_id": op, "category": "ambiguous", "approved": False,
+                "reason": "not covered by the classifier"} for op in known - covered]
     return result

@@ -4,8 +4,10 @@
 """
 from __future__ import annotations
 
+import json
 import os
-from dataclasses import dataclass
+from typing import Tuple
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -66,6 +68,7 @@ class Profile:
     publish_revision: bool = False
     # 会话请求清单（多动作规划核对）。
     request_plan: bool = False
+    routed_stages: Tuple[str, ...] = ()
 
 
 PROFILES = {
@@ -86,6 +89,11 @@ PROFILES = {
 }
 
 
+PROFILES["plan-multi-routed"] = replace(
+    PROFILES["plan-multi"], name="plan-multi-routed", routed_stages=("plan", "intent")
+)
+
+
 def load_env() -> None:
     """项目 .env 覆盖外层进程变量，并移除不属于被测服务的令牌，防止凭证发往错误端点。"""
     from dotenv import load_dotenv
@@ -100,6 +108,17 @@ def model_settings() -> dict:
     if not model or not os.getenv("ANTHROPIC_API_KEY", "").strip():
         raise RuntimeError("需要在 .env 配置 ANTHROPIC_API_KEY 与 LLM_MODEL")
     settlement = "deepseek_flash_cache_20261024" if model == "deepseek-flash" else "legacy"
-    return {"model": model, "base_url": base_url, "settlement_policy": settlement,
+    from evaluation.retail_ledger import ModelPricing
+
+    aux_model = os.getenv("HARNESS_AUX_MODEL", "").strip()
+    raw = os.getenv("HARNESS_PRICING_TABLE", "").strip()
+    table = None
+    if raw:
+        table = {name: ModelPricing(**{"model": name, **fields}) for name, fields in json.loads(raw).items()}
+        if model not in table or (aux_model and aux_model not in table):
+            raise ValueError("Missing model in HARNESS_PRICING_TABLE")
+        settlement = table[model].settlement_policy
+    return {"aux_model": aux_model, "pricing_table": table,
+            "model": model, "base_url": base_url, "settlement_policy": settlement,
             "user_model": os.getenv("HARNESS_USER_MODEL", "").strip() or model,
             "judge_model": os.getenv("HARNESS_JUDGE_MODEL", "").strip() or model}

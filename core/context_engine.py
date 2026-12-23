@@ -44,9 +44,13 @@ class ContextEngine:
         *,
         language: str = "en",
         budget_tokens: int = 32000,
+        low_watermark_ratio: float = 0.70,
         keep_recent_turns: int = 2,
         summarizer: Optional[Callable[[str, int], Any]] = None,
     ):
+        if not 0 < low_watermark_ratio < 1:
+            raise ValueError("low_watermark_ratio must lie between 0 and 1")
+        self.low_watermark_ratio = low_watermark_ratio
         self.store = store
         self.language = language
         self.budget_tokens = max(2000, int(budget_tokens))
@@ -61,7 +65,7 @@ class ContextEngine:
         label = (f"{STATE_MARK} at turn {turn}; system-provided, not user input, not authorization]"
                  if self.language == "en" else
                  f"{STATE_MARK} 第 {turn} 轮；系统提供，不是用户输入，也不构成授权]")
-        return label + "\n" + json.dumps(state, ensure_ascii=False, default=str)
+        return label + "\n" + json.dumps(state, ensure_ascii=False, default=str, sort_keys=True, separators=(",", ":"))
 
     def user_blocks(self, turn: int, state: Dict[str, Any], message: str) -> List[Dict[str, Any]]:
         return [{"type": "text", "text": self.state_block(turn, state)}, {"type": "text", "text": message}]
@@ -114,6 +118,9 @@ class ContextEngine:
     @staticmethod
     def _elide(result: Dict[str, Any], call: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         name = (call or {}).get("name", "tool")
+        content = str(result.get("content", ""))
+        if name == "load_skill" or any(k in content for k in ('"display_text"', '"policy_text"', '"pending_confirmation"')):
+            return result
         stub = {"elided": True, "tool": name, "input": (call or {}).get("input", {}),
                 "note": "Older result omitted to save context; call the tool again if the details are needed."}
         return {**result, "content": json.dumps(stub, ensure_ascii=False)}
@@ -150,16 +157,21 @@ class ContextEngine:
         cstate = self.store.context_state(client, conv)
         everything = {"*"}
         tokens = self.estimate_tokens(self._render(rows, cstate, everything), cstate)
-        if tokens <= self.budget_tokens:
+        if tokens < self.budget_tokens:
             return {}
         cutoff = turn - 1 - self.keep_recent_turns
         if cutoff <= 0:
             return {}
         record: Dict[str, Any] = {"turn": turn, "tokens_before": tokens}
-        if int(cstate.get("elided_upto_turn") or 0) < cutoff:
-            cstate["elided_upto_turn"] = cutoff
+        start = int(cstate.get("elided_upto_turn") or 0)
+        if start >= cutoff:
+            return {}
+        for upto in range(start + 1, cutoff + 1):
+            cstate["elided_upto_turn"] = upto
             tokens = self.estimate_tokens(self._render(rows, cstate, everything), cstate)
-            record["elided_upto_turn"] = cutoff
+            record["elided_upto_turn"] = upto
+            if tokens <= self.budget_tokens * self.low_watermark_ratio:
+                break
         summary_upto = int((cstate.get("summary") or {}).get("upto_turn") or 0)
         if tokens > self.budget_tokens and self.summarizer is not None and summary_upto < cutoff:
             older = [r for r in rows if r["turn"] <= cutoff]

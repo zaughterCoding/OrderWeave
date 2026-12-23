@@ -112,6 +112,11 @@ class RetailRoleMixin:
 
     retail_allowed_tools: Tuple[str, ...] = RETAIL_ALL_TOOLS
     serial_read_tools = RETAIL_READ_ONLY_TOOLS
+    read_only_tools = tuple(sorted(set(RETAIL_READ_ONLY_TOOLS) | {"load_skill", "search_knowledge_base"}))
+    max_read_only_rounds = 16
+    max_write_rounds = 6
+    max_total_rounds = 20
+    max_repeat_same_call = 2
     retail_prompt_en: str = ""
     retail_prompt_zh: str = ""
 
@@ -567,15 +572,16 @@ class RetailMultiAgent:
             return self.fail_turn(ex, t0)
         return self.finish_turn(req, result, t0)
 
+    def begin_request_budget(self):
+        if self.ledger is not None:
+            self.ledger.begin_turn(self.turn_label, self.max_requests_per_turn)
+
     def begin_turn(self, req: Request) -> float:
-        """图与 legacy 共用同一个轮次预算和交易保护。"""
+        """Service preparation already counts plan/confirm. Direct callers start here."""
         t0 = time.monotonic()
         self.stats.total += 1
-        if self.ledger is not None:
-            # 每个外部用户轮次重置 32 次请求计数，User／Judge 不进入该计数。
-            self.ledger.begin_turn(
-                self.turn_label, self.max_requests_per_turn
-            )
+        if not getattr(req, "retail_budget_started", False):
+            self.begin_request_budget()
         req.retail_primary = None
         req.retail_guard = {
             "turn": req.turn,

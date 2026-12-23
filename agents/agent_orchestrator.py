@@ -1150,7 +1150,7 @@ class AgentOrchestrator:
                         recognition_history = list((req.history or [])[-2:]) + [{
                             "role": "system",
                             "content": "服务端调度语境，仅供意图消歧，不提供身份或交易授权：" +
-                                       json.dumps(req.retail_task, ensure_ascii=False, sort_keys=True),
+                                       json.dumps(req.retail_task, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
                         }]
                     intent_result = await self._intent_recognizer.recognize(
                         req.message, history=recognition_history

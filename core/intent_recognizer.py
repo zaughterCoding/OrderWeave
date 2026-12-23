@@ -332,6 +332,7 @@ class IntentRecognizer:
         client: Any = None,
         language: Optional[str] = None,
         retail_mode: bool = False,
+        fallback_model: Optional[str] = None,
     ):
         if not model:
             raise ValueError("model is required")
@@ -345,6 +346,7 @@ class IntentRecognizer:
         # 评测入口注入带独立阶段计费的客户端；普通调用仍自行创建。
         self.client    = client
         self.model     = model
+        self.fallback_model = fallback_model
         self.threshold = confidence_threshold
         self.language  = language
         self.retail_mode = retail_mode
@@ -470,10 +472,17 @@ class IntentRecognizer:
         last_kind = "request_error"
         attempts: List[Dict[str, Any]] = []
         # 普通请求／解析错误有限重试；硬预算与截断停止由评测守卫向上抛出。
+        model = self.model
+        fallback = getattr(self, "fallback_model", None)
         for attempt in range(2):
+            if attempt and fallback and fallback != model:
+                from agents.retail_routing import record_fallback
+
+                attempts[-1]["fallback"] = record_fallback("intent", model, fallback, attempts[-1]["status"])
+                model = fallback
             try:
                 resp = await self.client.messages.create(
-                    model=self.model,
+                    model=model,
                     # 分类只需完整JSON，避免默认思考耗尽正文输出额度。
                     extra_body={"thinking": {"type": "disabled"}},
                     max_tokens=2048,
@@ -490,7 +499,14 @@ class IntentRecognizer:
                 raw_intent = data.get("intent")
                 if not isinstance(raw_intent, str) or not raw_intent.strip():
                     raise ValueError("模型未返回 intent 字段")
-                attempts.append({"attempt": attempt + 1, "status": "ok"})
+                if fallback and fallback != self.model and "confidence" in data:
+                    if type(data["confidence"]) not in (int, float, str):
+                        raise ValueError("Invalid confidence")
+                    confidence = float(data["confidence"])
+                    if not 0 <= confidence <= 1:
+                        raise ValueError("Invalid confidence")
+                    data["confidence"] = confidence
+                attempts.append({"attempt": attempt + 1, "model": model, "status": "ok"})
                 data["raw_intent"] = raw_intent
                 data["attempts"] = attempts
                 data["unknown_label"] = False
@@ -504,6 +520,9 @@ class IntentRecognizer:
                 except ValueError:
                     # 未知标签保留为显式错误，不能伪装成正确的 other。
                     data["intent"] = IntentCategory.OTHER
+                    attempts[-1]["status"] = "unknown_label"
+                    if not attempt and fallback and fallback != model:
+                        continue
                     data["unknown_label"] = True
                     data["confidence"] = 0.0
                 return data
@@ -525,6 +544,7 @@ class IntentRecognizer:
                 attempts.append(
                     {
                         "attempt": attempt + 1,
+                        "model": model,
                         "status": last_kind,
                         "error": str(ex)[:200],
                     }

@@ -38,10 +38,12 @@ from agents.retail_tools import (
     retail_tool_scope,
     retail_tools,
 )
+from agents.retail_routing import StageModelRouting
 from core.intent_recognizer import IntentRecognizer
 from core.skill_loader import SkillManager
 from evaluation.retail_ledger import (
     BudgetedClient,
+    ModelPricing,
     RetailLedger,
     build_budgeted_client,
 )
@@ -433,6 +435,8 @@ class RetailRuntimeConfig:
     # 会话请求清单：每轮抽取用户提出的写操作请求，进度由业务事件推出（需 compiled 上下文）。
     # 小样本漏做写操作减半、安全不退步，成本约增一成半，默认开启。
     request_plan: bool = True
+    routing: Optional[StageModelRouting] = None
+    pricing_table: Optional[Dict[str, ModelPricing]] = None
 
     @classmethod
     def from_env(cls) -> "RetailRuntimeConfig":
@@ -701,7 +705,7 @@ class RetailRuntime:
 
 
 def build_retail_runtime(
-    config: Optional[RetailRuntimeConfig] = None,
+    config: Optional[RetailRuntimeConfig] = None, *, inner_client=None,
 ) -> RetailRuntime:
     """按环境配置构造零售运行时；不会自动重置已有业务库。"""
     config = config or RetailRuntimeConfig.from_env()
@@ -722,14 +726,14 @@ def build_retail_runtime(
         raise ValueError("实验覆盖策略需要本地Qwen重排")
     encoder = QwenEmbeddingFunction() if config.enable_knowledge and config.embedding_model == "qwen" else None
     try:
-        return _build_retail_runtime(config, encoder)
+        return _build_retail_runtime(config, encoder, inner_client)
     except Exception:
         if encoder is not None:
             encoder.close()
         raise
 
 
-def _build_retail_runtime(config: RetailRuntimeConfig, encoder) -> RetailRuntime:
+def _build_retail_runtime(config: RetailRuntimeConfig, encoder, inner_client=None) -> RetailRuntime:
 
     if config.support_enabled:
         if str(config.language).lower() != "zh":
@@ -788,7 +792,13 @@ def _build_retail_runtime(config: RetailRuntimeConfig, encoder) -> RetailRuntime
         if len(knowledge_rows) + len(support_rows) != COMBINED_KNOWLEDGE_SEGMENTS:
             raise RuntimeError("旧 29 段与支持 6 段合并后不是 35 段")
 
+    routing = config.routing or StageModelRouting(config.model)
+    if routing.primary_model != config.model:
+        raise ValueError("Routing primary must match the runtime model")
+    if any(model not in (config.pricing_table or {}) for model in routing.stage_models.values()):
+        raise ValueError("Routing requires a pricing table")
     ledger = RetailLedger(
+        pricing_table=config.pricing_table,
         path=config.ledger_path,
         budget_cny=config.budget_cny,
         input_price_cny_per_mtok=config.input_price_cny_per_mtok,
@@ -797,16 +807,16 @@ def _build_retail_runtime(config: RetailRuntimeConfig, encoder) -> RetailRuntime
         model=config.model,
         settlement_policy=config.ledger_settlement_policy,
     )
-    api_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("未设置 ANTHROPIC_API_KEY")
-    client = build_budgeted_client(
-        api_key=api_key,
-        base_url=config.base_url or None,
-        ledger=ledger,
-        stage="agent",
-        thinking={"type": config.model_thinking} if config.model_thinking in {"enabled", "disabled"} else None,
-    )
+    thinking = {"type": config.model_thinking} if config.model_thinking in {"enabled", "disabled"} else None
+    if inner_client is not None:
+        client = BudgetedClient(inner_client, ledger, "agent", thinking=thinking)
+    else:
+        api_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
+        if not api_key:
+            raise RuntimeError("未设置 ANTHROPIC_API_KEY")
+        client = build_budgeted_client(
+            api_key=api_key, base_url=config.base_url or None, ledger=ledger, stage="agent", thinking=thinking,
+        )
 
     store = RetailStore(
         config.db_path, config.seed_path, language=config.language
@@ -923,13 +933,14 @@ def _build_retail_runtime(config: RetailRuntimeConfig, encoder) -> RetailRuntime
             client=client.for_stage("roles", count_turn=True),
             model=config.model,
             intent_recognizer=IntentRecognizer(
-                model=config.model,
+                model=routing.model_for("intent"),
+                fallback_model=routing.fallback_for("intent"),
                 client=client.for_stage("intent", count_turn=True),
                 language=language,
             ),
             composer=ResponseComposer(
                 client.for_stage("composer", count_turn=True),
-                config.model,
+                routing.model_for("composer"),
                 None,
                 language=language,
                 retail_mode=True,
@@ -989,7 +1000,7 @@ def _build_retail_runtime(config: RetailRuntimeConfig, encoder) -> RetailRuntime
 
         context_engine = ContextEngine(
             store, language=language, budget_tokens=config.context_budget_tokens,
-            summarizer=make_llm_summarizer(client.for_stage("compact", count_turn=True), config.model),
+            summarizer=make_llm_summarizer(client.for_stage("compact", count_turn=True), routing.model_for("compact")),
         )
 
     service = RetailService(
@@ -1015,6 +1026,8 @@ def _build_retail_runtime(config: RetailRuntimeConfig, encoder) -> RetailRuntime
         fact_client=(client.for_stage("extract", count_turn=True)
                      if config.task_facts and config.context_mode == "compiled" else None),
         publish_revision=config.publish_revision,
+        plan_model=routing.model_for("plan"),
+        plan_fallback_model=routing.fallback_for("plan"),
         plan_client=(client.for_stage("plan", count_turn=True)
                      if config.request_plan and config.context_mode == "compiled" else None),
     )

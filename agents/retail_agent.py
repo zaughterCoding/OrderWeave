@@ -6,10 +6,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
+import re
 import threading
 import time
+import unicodedata
+import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -35,6 +39,7 @@ from agents.retail_tools import RETAIL_READ_ONLY_TOOLS, retail_tool_scope, retai
 from agents.retail_hooks import single_agent_hooks
 from agents.retail_response_guard import constrain_response
 from mcp_tools.retail_store import RetailStore, SupportStateError
+from memory.tool_facts import record_tool_traces, select_tool_facts, sync_after_writes
 from monitor import live_events
 
 logger = logging.getLogger(__name__)
@@ -103,6 +108,11 @@ class RetailAgent(BaseAgent):
     max_tool_rounds = 10
     max_tool_uses_per_response = 1
     serial_read_tools = RETAIL_READ_ONLY_TOOLS
+    read_only_tools = tuple(sorted(set(RETAIL_READ_ONLY_TOOLS) | {"load_skill", "search_knowledge_base"}))
+    max_read_only_rounds = 16
+    max_write_rounds = 6
+    max_total_rounds = 20
+    max_repeat_same_call = 2
     capture_tool_results = True
     profile = AgentProfile(
         role="零售订单与退货服务",
@@ -310,10 +320,16 @@ class RetailService:
         fact_client: Any = None,
         publish_revision: bool = False,
         plan_client: Any = None,
+        plan_model: str = "",
+        plan_fallback_model: Optional[str] = None,
+        no_progress_limit: int = 3,
     ):
         self.store = store
         # 为空时不维护请求清单（消融对照）。
+        self.no_progress_limit = max(1, int(no_progress_limit))
         self.plan_client = plan_client
+        self.plan_model = plan_model or confirmation_model
+        self.plan_fallback_model = plan_fallback_model
         # 发布前校验并让模型修订一次；关闭时只由发布守卫替换（对照）。
         self.publish_revision = bool(publish_revision)
         # 为空时不维护事实账本（消融对照）。
@@ -379,6 +395,134 @@ class RetailService:
             for item in pending
         ]
 
+    @staticmethod
+    def _tokens(message):
+        return set(re.findall(r"[a-z0-9]+|[\u3400-\u9fff]", unicodedata.normalize("NFKC", message).casefold()))
+
+    def _repeat_closed(self, message, user, conv):
+        from agents.retail_response_guard import _ORDER_ID, _order_id
+
+        started = time.monotonic()
+        previous = self.store.last_response_guard(user, conv)
+        if previous.get("no_progress_action") not in {"closed_and_handoff", "already_closed_short_circuit"}:
+            return None
+        if previous["turn"] != self.store.current_turn(user, conv) or self.store.active_pending(user, conv):
+            return None
+        normalized = unicodedata.normalize("NFKC", message)
+        if any(_order_id(m.group()) not in previous["closed_order_ids"] for m in _ORDER_ID.finditer(normalized)):
+            return None
+        old = set(previous["closed_user_message"])
+        tokens = self._tokens(normalized)
+        if not old or len(tokens & old) / len(tokens | old) < 0.55:
+            return None
+        # A short new question or change can be buried in a long repeated message.
+        if tokens != old and (any(t.isdigit() for t in tokens - old)
+                              or (tokens - old) & {"resume", "restart", "reopen"}):
+            return None
+        if tokens != old and (
+            "?" in normalized or re.search(r"改为|改成|换成|另外|取消|查询|请问|能否|不要|只退", normalized)
+            or (tokens - old) & {"instead", "change", "another", "different", "cancel", "exchange",
+                                 "only", "also", "status", "track", "modify", "switch", "new", "update",
+                                 "address", "shipping", "refund", "return", "replace", "not", "what", "when", "how", "why", "where"}
+        ):
+            return None
+
+        turn = self.store.begin_turn(user, conv)
+        guard = {key: previous[key] for key in ("closed_user_message", "closed_order_ids", "handoff_id")}
+        guard.update(no_progress_action="already_closed_short_circuit", model_calls_skipped=True)
+        reply = (f"This operation remains stopped. Simulated handoff {guard['handoff_id']} was recorded. "
+                 "You can make a new request." if self.language == "en" else
+                 f"该操作已停止，模拟交接编号 {guard['handoff_id']}。如有新需求，请告诉我。")
+        self.store.save_visible_turn(user, conv, turn, message, reply, response_guard=guard)
+        latency = round((time.monotonic() - started) * 1000, 1)
+        result = RetailTurnResult(reply, True, AgentType.RETAIL, turn, latency,
+                                  request_id=uuid.uuid4().hex[:8], response_guard=guard)
+        self._record_turn_event(result, message, user, conv, self.store.bound_user_id(user, conv), [], [], [])
+        self._record_trace(result, user, conv)
+        return result
+
+    @staticmethod
+    def _new_topic(message, tokens, previous, goals):
+        old = set(previous.get("last_no_progress_tokens", []))
+        if not old or len(tokens & old) / len(tokens | old) >= 0.30:
+            return False
+        text = unicodedata.normalize("NFKC", message).casefold()
+        actions = {
+            "return": r"\b(?:returns?|returning|refunds?)\b|退货|退款",
+            "exchange": r"\b(?:exchanges?|swap|replace)\b|换货|更换",
+            "cancel": r"\bcancel(?:lation|led|ed)?\b|取消",
+            "modify_items": r"\b(?:items?|quantity|replace|substitute)\b|商品修改|换商品|数量",
+            "modify_payment": r"\b(?:payment|pay|card)\b|付款|支付",
+            "modify_address": r"\b(?:address|zip|postcode)\b|地址|邮编",
+        }
+        actions["modify_user_address"] = actions["modify_address"]
+        for goal in goals:
+            order = (goal.get("order_id") or "").lstrip("#").casefold()
+            if (order and order in text) or re.search(actions[goal["kind"]], text):
+                return False
+        return bool(re.search(
+            r"\?|\b(?:what|which|where|when|how|why|who|tell|show|find|recommend|looking|products?|catalog|shipping)\b"
+            r"|请问|什么|怎么|哪些|推荐|查询|想买|新问题", text))
+
+    def _check_progress(self, request, before, pending, bound, plan, record):
+        from agents.retail_plan import open_goals
+        from mcp_tools.retail_store import evaluate_confirmation
+
+        user, conv, turn = request.user_id, request.conv_id, request.turn
+        goals = open_goals(plan)
+        if not pending and not (bound and goals):
+            return None
+
+        def pending_key(items):
+            return sorted((p["op_id"], p["kind"], p.get("order_id"), p["status"]) for p in items)
+
+        if pending_key(before) != pending_key(pending):
+            return None
+        displayed = [p for p in pending if p["status"] == "displayed"]
+        for item in displayed:
+            decision = self.store.confirmation_decision(user, conv, turn, item["op_id"])
+            approved = (decision["approved"] if decision is not None else
+                        evaluate_confirmation(request.message, item, displayed, language=self.store.language).approved)
+            if approved:
+                return None
+
+        state = {"bound_user": bound, "pending": pending_key(pending),
+                 "goals": sorted((g["id"], g["kind"], g.get("order_id"), g["status"]) for g in goals)}
+        signature = hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
+        previous = self.store.last_response_guard(user, conv)
+        same = previous.get("turn") == turn - 1 and previous.get("no_progress_signature") == signature
+        count = previous["no_progress_count"] + 1 if same else 1
+        tokens = self._tokens(request.message)
+        if not pending and count >= 3 and self._new_topic(request.message, tokens, previous, goals):
+            return None
+        record.update(no_progress_signature=signature, no_progress_count=count, no_progress_action="clarify",
+                      last_no_progress_tokens=sorted(tokens))
+
+    def _close_loop(self, request, pending, plan, record):
+        from agents.retail_plan import open_goals, stop_active_goals
+        from agents.retail_response_guard import _order_id
+
+        user, conv, turn = request.user_id, request.conv_id, request.turn
+        goals = open_goals(plan)
+        if pending:
+            self.store.cancel_pending(user, conv, reason="livelock_no_progress")
+        if goals:
+            self.store.save_request_plan(user, conv, stop_active_goals(plan, turn, reason="livelock_no_progress"), turn)
+        handoff = self.store.record_handoff(
+            user, conv, summary="Simulated handoff only. Stopped unconfirmed operations after repeated inactivity.",
+            reason="livelock_no_progress")["handoff_id"]
+        record.update(no_progress_action="closed_and_handoff", handoff_id=handoff,
+                      cancelled_pending_op_ids=[p["op_id"] for p in pending],
+                      stopped_goal_ids=[g["id"] for g in goals],
+                      closed_order_ids=sorted({_order_id(x["order_id"]) for x in pending + goals if x.get("order_id")}),
+                      closed_user_message=sorted(self._tokens(request.message)))
+        if self.language != "en":
+            return ("连续多轮未获有效确认且无业务进展，当前操作已安全停止，未修改任何订单或账户。"
+                    f"已记录模拟人工交接 {handoff}，未接入真实坐席或创建真实工单。您可提出新需求或结束对话。")
+        return ("After several turns without valid confirmation or progress, I safely stopped this request. "
+                f"No orders or accounts were changed. Simulated handoff {handoff} was recorded. "
+                "No real agent was contacted or ticket opened. You can make a new request or end the chat.")
+
     async def handle_turn(
         self,
         message: str,
@@ -394,6 +538,9 @@ class RetailService:
                 "请缩短输入后重试。"
             )
         async with self._lock_for(client_user_id, conv_id):
+            closed = self._repeat_closed(text, client_user_id, conv_id)
+            if closed is not None:
+                return closed
             if self.workflow is not None:
                 return await self.workflow.handle_turn(text, client_user_id, conv_id)
             return await self._handle_turn_locked(text, client_user_id, conv_id)
@@ -458,7 +605,8 @@ class RetailService:
         history = self.store.visible_history(client_user_id, conv_id)
         previous = next((h["content"] for h in reversed(history) if h.get("role") == "assistant"), "")
         with live_events.span("step", "request_plan") as live:
-            ops = await extract(self.plan_client, self.confirmation_model, plan, previous, message)
+            ops = await extract(self.plan_client, self.plan_model, plan, previous, message,
+                                fallback_model=self.plan_fallback_model)
             live.set(ops=ops)
         if ops is None:
             return {"error": "extraction_failed"}
@@ -468,12 +616,39 @@ class RetailService:
         return {"accepted": [a["action"] for a in out["accepted"]],
                 "rejected": [r["reason"] for r in out["rejected"]]}
 
-    def _refresh_plan(self, client_user_id, conv_id, pending, nudged=()) -> Dict[str, Any]:
+    def _known_orders_by_id(self, client_user_id, conv_id, bound_user_id, plan):
+        from agents.retail_state_guard import active_order_goals
+
+        if not bound_user_id or self.store.bound_user_id(client_user_id, conv_id) != bound_user_id:
+            return {}
+        orders = {}
+        for oid in sorted({oid for oid, _, _ in active_order_goals(plan.get("goals", []))}):
+            result = self.store.get_order_details(client_user_id, conv_id, oid)
+            order = result.get("order") or {}
+            if result.get("success") and order.get("user_id") == bound_user_id:
+                snapshot = {"status": order.get("status")}
+                if "payment_history" in order:
+                    snapshot["payment_history"] = [
+                        {"transaction_type": entry.get("transaction_type")} for entry in order["payment_history"]
+                    ]
+                orders[oid] = snapshot
+        return orders
+
+    def _refresh_plan(self, client_user_id, conv_id, pending, nudged=(), dependency_nudged=(),
+                      orders_by_id=None) -> Dict[str, Any]:
         """按业务记录刷新清单进度并持久化；不改变已抽取到的轮次。"""
         from agents.retail_plan import refresh
+        from agents.retail_state_guard import reverify_plan_goals
 
         plan, processed = self.store.request_plan(client_user_id, conv_id)
         plan = refresh(plan, self.store.list_events(client_user_id, conv_id), pending)
+        bound = self.store.bound_user_id(client_user_id, conv_id)
+        orders = self._known_orders_by_id(client_user_id, conv_id, bound, plan)
+        if orders_by_id is not None:
+            orders_by_id.update(orders)
+        plan = reverify_plan_goals(plan, orders)
+        if dependency_nudged:
+            plan["dependency_nudged"] = sorted(set(plan.get("dependency_nudged") or []) | set(dependency_nudged))
         if nudged:
             plan["nudged"] = sorted(set(plan.get("nudged") or []) | set(nudged))
         self.store.save_request_plan(client_user_id, conv_id, plan, processed)
@@ -487,16 +662,39 @@ class RetailService:
         first_event_id = int(events_before[-1]["event_id"]) if events_before else 0
         facts_read_ms = (time.perf_counter() - facts_started) * 1000
         turn = self.store.begin_turn(client_user_id, conv_id)
+        begin_budget = getattr(self.agent, "begin_request_budget", None)
+        if begin_budget:
+            begin_budget()
         memory_error = ""
         pending_before = self.store.active_pending(client_user_id, conv_id)
         bound_user_id = self.store.bound_user_id(client_user_id, conv_id)
-        pending_brief = self._pending_brief(pending_before)
+        initial_pending = pending_before
         # 确认判定、事实抽取与请求清单互不依赖，并行执行以免增加轮延迟。
         _, facts_update, plan_update = await asyncio.gather(
             self._judge_confirmations(message, client_user_id, conv_id, turn, pending_before),
             self._update_facts(message, client_user_id, conv_id, turn),
             self._update_plan(message, client_user_id, conv_id, turn, first_event_id))
-        plan = self._refresh_plan(client_user_id, conv_id, pending_before) if self.plan_client is not None else None
+        invalidated = []
+        decisions = {}
+        for item in pending_before:
+            if item["status"] != "displayed":
+                continue
+            op_id = item["op_id"]
+            decision = self.store.confirmation_decision(client_user_id, conv_id, turn, op_id)
+            if decision is None:
+                continue
+            decisions[op_id] = decision
+            category = decision["category"]
+            if category in {"param_change", "explicit_reject"} and self.store.cancel_pending_op(
+                    client_user_id, conv_id, op_id, f"confirmation_{category}"):
+                invalidated.append({"op_id": op_id, "kind": item["kind"], "order_id": item.get("order_id"),
+                                    "category": category})
+        if invalidated:
+            pending_before = self.store.active_pending(client_user_id, conv_id)
+        pending_brief = self._pending_brief(pending_before)
+        orders_by_id = {}
+        plan = (self._refresh_plan(client_user_id, conv_id, pending_before, orders_by_id=orders_by_id)
+                if self.plan_client is not None else None)
 
         support_record: Optional[Dict[str, Any]] = None
         support_state_error = ""
@@ -597,7 +795,9 @@ class RetailService:
 
         for item in pending_brief:
             # 只供编排路由参考；执行时业务库仍按同轮同操作的判定独立核验。
-            decision = self.store.confirmation_decision(client_user_id, conv_id, turn, str(item.get("op_id")))
+            decision = decisions.get(item["op_id"])
+            if decision:
+                item.update(confirmation_category=decision["category"], confirmation_reason=decision["reason"])
             item["confirmation_approved"] = None if decision is None else bool(decision["approved"])
         request = Request(
             message=message,
@@ -616,11 +816,32 @@ class RetailService:
                 "return_flow": (support_record or {}).get("return_flow", {}),
             }, pending_brief),
         )
+        from agents.retail_livelock import LivelockDetector, is_write
+
+        request.detector = LivelockDetector(no_progress_limit=self.no_progress_limit)
+        request.livelock = self.store.load_livelock_state(client_user_id, conv_id)
+        last_assistant = next(
+            (str(m.get("content") or "") for m in reversed(history or []) if m.get("role") == "assistant"),
+            "",
+        )
+        open_goal_list = None
         if plan is not None:
             from agents.retail_plan import open_goals
 
+            open_goal_list = open_goals(plan)
+        request.detector.begin_turn(
+            request.livelock, message, last_assistant=last_assistant, active_goals=open_goal_list
+        )
+        request.initial_pending = initial_pending
+        request.prepare_version = self.store.prepare_version
+        request.write_count = sum(map(is_write, events_before))
+        request.has_approval = any(d["approved"] for d in decisions.values())
+        request.retail_budget_started = bool(begin_budget)
+        if plan is not None:
             # 供转人工提醒与路由使用；只含仍未完成的请求。
-            request.retail_plan = open_goals(plan)
+            request.retail_plan = open_goal_list
+            request.retail_orders_by_id = orders_by_id
+            request.plan_dependency_nudged = list(plan.get("dependency_nudged") or [])
         if self.publish_revision:
             def publish_check(text, traces):
                 pending_now = self.store.active_pending(client_user_id, conv_id)
@@ -637,6 +858,7 @@ class RetailService:
             request.publish_check = publish_check
         if self.skill_library is not None:
             request.retail_skills = self.skill_library
+            request.skill_store = self.store
             request.loaded_skills = self._loaded_skills(client_user_id, conv_id)
         if engine is not None:
             compaction = await engine.prepare(client_user_id, conv_id, turn)
@@ -644,6 +866,13 @@ class RetailService:
                                      "pending_confirmation": pending_brief, "task": request.retail_task,
                                      "recent_events": [{"kind": e["event_type"], "order_id": e.get("order_id"),
                                                         "op_id": e.get("op_id")} for e in events_before[-6:]]}
+            selected = select_tool_facts(
+                self.store.tool_facts(client_user_id, conv_id), message=message,
+                active_goals=request.retail_plan if plan is not None else (), pending=pending_before, bound_user_id=bound_user_id)
+            if selected:
+                state["tool_facts"] = selected
+            if invalidated:
+                state["invalidated_pending"] = invalidated
             if self.fact_client is not None:
                 from memory.task_facts import state_view
 
@@ -651,7 +880,7 @@ class RetailService:
             if plan is not None:
                 from agents.retail_plan import plan_view
 
-                state["requests"] = plan_view(plan)
+                state["requests"] = plan_view(plan, orders_by_id=orders_by_id)
             if support_packet is not None:
                 state["support"] = support_packet
             if context_text:
@@ -680,6 +909,7 @@ class RetailService:
             "facts_read_ms": facts_read_ms,
             "turn": turn,
             "memory_error": memory_error,
+            "bound_user_before": bound_user_id,
             "pending_before": pending_before,
             "support_record": support_record,
             "support_state_error": support_state_error,
@@ -739,6 +969,15 @@ class RetailService:
             if int(item["event_id"]) > first_event_id
         ]
         current_bound_user = self.store.bound_user_id(client_user_id, conv_id)
+        if response.tool_traces or new_events:
+            session = (client_user_id, conv_id)
+            facts = self.store.tool_facts(*session)
+            record_tool_traces(facts, response.tool_traces, turn=turn, bound_user_id=current_bound_user)
+            sync_after_writes(
+                facts, new_events, turn=turn, bound_user_id=current_bound_user,
+                fetch_order=lambda oid: self.store.get_order_details(*session, oid),
+                fetch_user=lambda: self.store.get_user_details(*session))
+            self.store.save_tool_facts(*session, facts)
         facts_read_ms += (time.perf_counter() - facts_started) * 1000
         prepared = [
             item
@@ -760,13 +999,15 @@ class RetailService:
             language=self.language,
         )
         guarded.record["facts_read_ms"] = round(facts_read_ms, 3)
-        live_events.emit("guard", "response_guard", draft=text, final=guarded.text, record=guarded.record)
         text = guarded.text
+        plan = {}
         if self.plan_client is not None:
             from agents.retail_plan import reminder
 
             nudged = getattr(request, "plan_handoff_nudged", None) or ()
-            plan = self._refresh_plan(client_user_id, conv_id, pending_after, nudged)
+            request.retail_orders_by_id = {}
+            plan = self._refresh_plan(client_user_id, conv_id, pending_after, nudged,
+                                      getattr(request, "plan_dependency_nudged", ()), request.retail_orders_by_id)
             if guarded.record.get("mode") == "controlled" and not guarded.record.get("recovery_signature"):
                 # 执行结果由固定话术替代模型回复时，模型无法提及其余请求；由清单确定性补充。
                 note = reminder(plan, self.language == "en", turn, pending_after)
@@ -788,6 +1029,45 @@ class RetailService:
                          "You can provide the requested information or ask for a human."
                          if self.language == "en" else
                          "\n相同问题仍无法核实，本次处理已停止。您可补充上述信息，或明确要求人工协助。")
+        # ConfirmationStopHook ends the role, but the store still audits each refusal.
+        only_refusals = bool(response.tool_traces) and all(
+            isinstance(t.get("result"), dict) and t["result"].get("error_code") == "confirmation_required"
+            and not t["result"].get("success") for t in response.tool_traces
+        ) and all(e["event_type"].endswith("_rejected") for e in new_events)
+        if (response.success and (only_refusals or (not response.tool_traces and not new_events))
+                and not context["compaction"].get("plan_update", {}).get("accepted")
+                and context["bound_user_before"] == current_bound_user):
+            self._check_progress(request, pending_before, pending_after, current_bound_user, plan, guarded.record)
+        from agents.retail_livelock import action_fp, assess_turn_progress, is_write
+
+        session = (client_user_id, conv_id)
+        writes = request.write_count + sum(map(is_write, new_events))
+        actions = self.store.turn_actions(*session, turn)
+        gone = {e["op_id"] for e in new_events if e["event_type"].endswith("_cancelled")}
+        gone.update(op for e in new_events for op in e["payload"].get("superseded", []))
+        updates = context["compaction"]
+        progress = assess_turn_progress(new_events, context["bound_user_before"] != current_bound_user,
+                                        updates.get("plan_update", {}).get("accepted")
+                                        or updates.get("facts_update", {}).get("accepted"))
+        state = request.livelock
+        if getattr(request, "recovery_attempt", False):
+            state["recover"] = True
+        phase = request.detector.evaluate_turn(
+            state, turn, prepared=[action_fp(x, writes) for x in actions],
+            versions=[[x["retail_user_id"], writes, x["base_fingerprint"]] for x in actions],
+            cancelled=[action_fp(x, request.write_count) for x in request.initial_pending if x["op_id"] in gone],
+            active=[action_fp(x, writes) for x in pending_after], progress=progress,
+            blocked=getattr(request, "livelock_block", None), writes=writes,
+            goals=[g["id"] for g in plan.get("goals", []) if g["status"] in ("open", "awaiting_confirmation")],
+            stalled=guarded.record.get("no_progress_count", 0), approved=request.has_approval)
+        guarded.record.update(livelock_phase=phase, livelock_reason=state.get("reason"), livelock_fp=state.get("fp"))
+        if phase == "safe_close_and_handoff":
+            text = self._close_loop(request, pending_after, plan, guarded.record)
+            guarded.record["changed"] = True
+            guarded.record.pop("plan_reminder", None)
+            prepared = []
+        self.store.save_livelock_state(*session, state)
+        live_events.emit("guard", "response_guard", draft=response.content, final=text, record=guarded.record)
         display_failed: List[str] = []
         for item in prepared:
             display_text = str(item.get("display_text") or "").strip()

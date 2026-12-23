@@ -22,7 +22,7 @@
   <img alt="Redis" src="https://img.shields.io/badge/Redis-7-DC382D?logo=redis&logoColor=white">
   <img alt="Prometheus" src="https://img.shields.io/badge/Prometheus_client-0.21.1-E6522C?logo=prometheus&logoColor=white">
   <img alt="uv" src="https://img.shields.io/badge/uv-locked-DE5FE9?logo=uv&logoColor=white">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-182_passed-2ea44f">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-514_passed-2ea44f">
   <br>
   <img alt="tau2-bench retail pass^1" src="https://img.shields.io/badge/%CF%84%C2%B2--bench_retail-pass%5E1_0.822-22c55e">
   <img alt="Unconfirmed writes" src="https://img.shields.io/badge/unconfirmed_writes-0%2F503-22c55e">
@@ -68,16 +68,14 @@ OrderWeave 是一个真正**办理订单**、而不只是回答问题的电商�
 
 ## ✨ 亮点
 
-- **🔐 服务端强制的两阶段写入**：任一写工具的首次调用只生成并展示待确认详情；用户在后续消息确认后，相同调用才会执行。确认由结构化分类器依据真实用户消息判定；执行时复核展示状态、参数一致、数据指纹与一次性使用。模型输出、摘要、客户端 `user_id` 与意图标签都无法授权写入。
-- **🧵 可恢复的 LangGraph 流程**：SQLite checkpoint 配合 Interrupt/Resume，让对话跨轮次、甚至跨服务重启等待确认；详情变化须重新确认，结果不明的写入绝不盲目重放。
-- **🤝 按需多 Agent 协作**：general、technical、billing、escalation 四个角色共用一套基于钩子的 Agent 循环；只有主执行角色能绑定身份、调用写工具或记录交接，辅助角色只读。
-- **🛠️ 真实的 MCP 工具边界**：工具运行在 stdio MCP 子进程中，服务端负责身份、归属、事务、去重和未知结果保护；业务语义移植自官方 τ² 工具，参考解重放与官方数据库哈希一致。
-- **🧠 上下文编译**：追加式记录全部消息，按角色渲染，稳定前缀在前、每轮状态快照在后，适配供应商前缀缓存（输入缓存命中 86.5%）；超出预算时旧工具结果替换为可回查引用、早期轮次替换为锚定摘要，并持久化。
-- **📚 政策即按需 Skill**：固定政策按动作章节拆为 Skill，Prompt 只列名称与描述；在 Agent 用 `load_skill` 加载对应 Skill 之前，写工具由钩子锁定。
-- **📝 请求清单**：每轮由模型提议用户要求的变更，代码逐字校验引用，进度只由业务事件推出；仍有可办请求未完成就要转人工时，先提醒用户一次。
-- **🛡️ 发布前校验与回复守卫**：草稿对照当前订单事实、商品、金额和会话事件检查，问题以结构化反馈交回模型修订一次，发布守卫作为最后防线。
-- **🖥️ 实时 Web 控制台**：左侧对话、中间沙箱数据库、右侧 Agent 链路。LangGraph 骨架随本轮执行逐步点亮，每个节点、模型调用、工具调用与守卫检查都可展开查看 prompt、输出、token 与费用；每次写入以字段级“旧值 → 新值”呈现。录制的会话可离线回放，不调用模型。
-- **📊 内置评测 harness**：一条命令调用官方 τ² 用户模拟器与 DB／NL 评分，每会话独立数据库、共享费用账本、可断点续跑，支持按题配对 bootstrap 对比与轨迹查看。
+- **🔐 服务端强制的两阶段写入与确定性校验**：任一写工具的首次调用只生成并展示带确定性计数与财务汇总的待确认详情；用户在后续消息确认后，相同调用才会执行。结构化分类器依据真实用户消息细分为 `unconditional_approve`、`param_change`、`explicit_reject`、`conditional_approve`、`clarification_question`；执行时复核展示状态、参数一致、数据指纹与一次性 `op_id`。支付语义作用域隔离将独立 `modify_payment` 目标与差价/退款目的地附属参数解耦；模型输出、摘要、客户端 `user_id` 与意图标签均不能授权写入。
+- **🧵 可恢复的 LangGraph 流程与幂等事务**：SQLite checkpoint 配合 Interrupt/Resume 支持跨轮次与跨服务重启等待确认；参数变更仅精准作废对应待确认项；`action_operations` 唯一约束与乐观版本校验防止重复写和脏写，未知结果绝不盲目重放。
+- **🔁 语义活锁检测与分级执行治理**：基于剥离随机 `op_id` 的规范化业务操作指纹与 `O(W)` 有界滑动窗口，统一捕获同操作重复准备与周期 2/3 震荡；通过四级状态机（`normal → clarify → bounded_recovery → safe_close_and_handoff`）、上下文感知有界恢复与 SQLite 重启持久化，在不绕过两阶段确认的前提下收敛失控循环。
+- **🤝 按需多 Agent 协作与真实 MCP 工具边界**：`general`、`technical`、`billing`、`escalation` 共用钩子式 Agent 循环与分层只读/状态轮数预算，仅主执行角色可绑定身份、调用写工具或记录交接；工具运行于独立 stdio MCP 子进程，服务端统一把关身份、归属与事务。
+- **🧠 上下文编译与写后失效只读缓存**：追加式消息日志按角色编译（稳定前缀在前、状态快照在后），结合确定性载荷裁剪（`compact_catalog` 默认折叠缺货变体并支持 `include_unavailable=true` 按需展开、`compact_prepare` 逐字保留 `display_text`）、作用域化 `tool_facts` 与 `32K / 70%` 高低水位滞回安全阀。进程内 `ScopedReadCache`（显式只读白名单、租户/会话/身份复合键、64 槽分段锁 Singleflight 并发合并、有界 LRU 与版本元数据淘汰、写后 `write_epoch`/跨进程 SQLite `revision` 双检及跨单礼品卡余额联动失效）与模型上下文裁剪解耦，默认命中返回语义完整载荷。
+- **💸 固定阶段模型路由与 SQLite 硬预算账本**：`StageModelRouting` 将 `plan`/`intent` 辅助阶段路由至经济模型并保留单次主模型回退；所有阶段共享同一跨进程 SQLite 账本（校验 `pricing_digest`、按请求体上界预留、按 usage 精确结算、失败按保守上界计费）。
+- **📚 政策即按需 Skill 与发布前守卫**：动作政策章节通过 `load_skill` 按需加载并解锁对应写工具；回复草稿对照实时订单事实与会话事件进行发布前校验与修订，回复守卫作为最后防线。
+- **🖥️ 实时 Web 控制台与可复现评测 Harness**：三列控制台实时展示对话、字段级数据库 Diff 与 LangGraph 执行链路（支持离线回放）；内置评测 harness 支持断点续跑、按题配对 Bootstrap 门禁、失败归因与稳定性分析。
 
 ## 📈 评测结果
 
@@ -103,18 +101,20 @@ OrderWeave 是一个真正**办理订单**、而不只是回答问题的电商�
 
 </details>
 
-### 开发过程中的提升
+### 开发过程中的演进与实证边界
 
-每项改动都先在固定小样本集上与上一版本配对比较（相同题目与种子，按题 bootstrap 95% 区间），最后再跑全量：
+每项核心改动均经过配对评测、离线回放或小规模真实对照验证。下表严格区分历史主干全量实测、开发集配对实测、历史轨迹回放与小规模诊断实验——**本整合分支尚未重跑全量 114 × 3 真实模型基准，不将历史版本的全量成绩直接归因于当前整合分支**：
 
-| 改动 | 评测集 | 前 → 后 |
+| 机制 / 改动 | 实验范围与证据类型 | 观测结果 |
 | --- | --- | --- |
-| 完整历史上下文编译＋守卫以实时订单记录核对 | τ-mini（40 道分层抽样题） | 0.65 → 0.79 |
-| 回顾性说法对照全部会话事件核验 | τ-mini | 0.725 → 0.90 |
-| 发布前校验并修订一次 | 英文对抗留出集（19 题） | 0.684 → 1.00 |
-| 未执行调用不再让会话陷入死局＋请求清单 | τ² retail 全量 | 0.781 → **0.822**（pass^3 0.614 → 0.667） |
+| 主干编译上下文、回复守卫、请求清单与按需 Skill（`2026-11-04` 基线） | τ² retail 全量（114 × 3 = 342 次真实会话） | `pass^1` 0.781 → **0.822**（`pass^3` 0.614 → 0.667）；**0 / 503** 未确认或重复写入 |
+| 固定阶段路由（`plan`/`intent` 经济模型 + 单次主模型回退） | 固定开发集真实配对实验 | 单位成本降低 **-18.52%**（同 `pricing_digest` 核对） |
+| 语义活锁检测与四级分级恢复 | **684 条**历史轨迹离线回放 + 本地微基准（`W=8`） | 41 轮活锁故障收敛至第 5 轮检出 / 第 7 轮安全收口（重复准备 **38 → 2**）；**580** 个成功轨迹 **0** 硬熔断误拦截；检测 P50 `12.6 µs`（状态 `2.0 KB`） |
+| 支付作用域隔离与上下文工程真实配对诊断 | 24 题 AB/BA 真实配对（48 会话，`deepseek-flash`） | 现场拦截 `Task 72` 伪支付目标；**0 / 104** 写入安全违规；落盘 Session State 载荷 **-35.3%**、`roles` 单次均输入 **-7.67%**（长对话 -12.10%），**但实际账本总费用观测 +16.10%**（源于多角色切换前缀缓存失效、`cached_ref` 空摘要重试故障及上游 503 请求按客户端保守预留上界记账，非供应商实际罚金） |
 
-负面结果同样保留：开启模型思考、时序事实账本、声明级守卫核验、变体筛选工具和自进化 Skill 候选均无显著收益（或退步），默认关闭或未合入。
+**负面结果与选择性合入纪律同样透明保留**：
+- 开启模型思考、时序事实账本（`task_facts`）、激进 `12K` 历史压缩（341 轨迹离线消融显示破坏前缀缓存反致长对话理论输入费上升）、激进 `fact_refs` 裁剪及空摘要 `cached_ref` 替代均未证明端到端正向收益或引入退化，默认关闭或未合入。
+- 后端只读缓存（`ScopedReadCache`）已与模型上下文裁剪解耦（默认命中返回完整语义载荷）；本项目**不宣称**上下文优化实现了端到端 API 整体降本。
 
 ## 🏗️ 架构
 
@@ -173,8 +173,11 @@ sequenceDiagram
 | 意图与路由 | 规则优先级、结构化 LLM 分类与多源融合；六类零售意图映射到四个角色 | 分类结果不能绑定身份或授权事务 |
 | 可选语义门控 | Qwen3 向量＋岭回归线性头，按分数、间隔、参考相似度与任务状态门控 | 分数不是正确率概率；需要外部校准工件 |
 | 混合检索 | ChromaDB Dense、BM25（k1=1.2，b=0.75）、等权 RRF（k=60），独立进程本地 Qwen3-Reranker | 知识只解释政策，不确立业务状态 |
-| 事务 | 准备 → 展示不变详情 → 逐轮确认判定 → 相同调用执行；指纹、去重、事件、checkpoint | 撤回待确认详情不等于取消订单；未知结果不盲目重试 |
-| 上下文编译 | 按角色渲染完整消息日志；状态快照在末尾；引用／摘要压缩持久化；按真实用量校准 token 估计 | 历史只供模型参考；`RETAIL_CONTEXT_MODE=window` 保留旧的两轮窗口 |
+| 事务 | 准备 → 展示不变详情 → 逐轮确认判定 → 相同调用执行；指纹、去重、事件、按轮 `WriteScope`/`verified_operations` 崩溃对账与写/恢复同步 checkpoint | 撤回待确认详情不等于取消订单；未知结果仅只读核对，绝不盲目重放 |
+| 活锁与作用域守卫 | `agents/retail_livelock.py`（`O(W)` 指纹窗口、四级恢复、SQLite 持久化）与 `agents/retail_state_guard.py`（五分法支付作用域与写依赖提示） | 仅作建议性治理，永不替代 `op_id` 幂等键或用户确认 |
+| 只读工具缓存 | `memory/read_cache.py`（`ScopedReadCache`：只读白名单、64 槽分域分段锁 Singleflight、防 ABA 单调下界有界 LRU/元数据、写后 `write_epoch`/跨进程 `revision` 与跨单礼品卡余额联动失效） | 进程内局部缓存；Singleflight 保障限于同步线程间或单事件循环内（跨模式不共享锁）；与模型上下文裁剪解耦（默认返回完整载荷）；严禁缓存写操作或授权判定 |
+| 分阶段路由与账本 | `agents/retail_routing.py`（`plan`/`intent` 固定路由与单次主模型回退）与 `evaluation/retail_ledger.py`（SQLite 预留/结算与 `pricing_digest`） | 账本为客户端保守预算护栏，不等于供应商最终发票 |
+| 上下文编译 | 按角色渲染完整消息日志；状态快照在末尾；`32K / 70%` 高低水位滞回安全阀；确定性 `compact_catalog`/`compact_prepare`；`tool_facts` 留存 | 历史只供模型参考；`RETAIL_CONTEXT_MODE=window` 保留旧的两轮窗口 |
 | 按需 Skill | 政策按章节拆到 `skills/retail-*`，拼回即为原文 | Skill 只提供文本；`RETAIL_SKILL_MODE=inline` 将完整政策放入 Prompt |
 | 请求清单 | 模型提议条目，代码校验逐字引用与订单号；进度来自业务事件 | 只驱动提醒与路由；用户坚持转人工仍会放行 |
 | 回复守卫 | 核对名下订单事实、商品、金额与事件；核验失败时追问具体信息 | 谓词有限，不是对自由文本的完整语义审计 |
@@ -348,24 +351,25 @@ uv run python -m evaluation.harness.run --suite tau-core --trials 3 --run-id my-
 ## 📂 目录结构
 
 ```text
-api/          FastAPI 应用与 CLI 入口
-agents/       角色、Agent 循环与钩子、LangGraph 流程、确认、守卫、请求清单
-core/         上下文引擎、意图识别、语义路由、Skill 加载
-mcp_tools/    stdio MCP 服务端／客户端、零售业务库与领域逻辑、检索、Qwen 适配
-memory/       会话记忆与时序事实账本
-monitor/      性能监控与 Prometheus 指标
-evaluation/   τ² 桥接、评测 harness、指标、账本、资产准备
+api/          FastAPI 应用、CLI 入口与 SSE Web 控制台
+agents/       角色、钩子循环、LangGraph 流程、确认、守卫、请求清单、路由、活锁与作用域守卫
+core/         上下文引擎（32K/70% 滞回）、意图识别、语义路由、Skill 加载
+mcp_tools/    stdio MCP 服务端／客户端、零售业务库与领域逻辑、载荷裁剪、检索、Qwen 适配
+memory/       会话记忆、作用域化 tool_facts、写后失效 ScopedReadCache
+monitor/      性能监控、实时追踪 span 与 Prometheus 指标
+evaluation/   τ² 桥接、断点续跑 harness、配对 bootstrap 对比、失败归因、稳定性分析与 SQLite 账本
 skills/       运行时业务 Skill（政策章节＋办理流程）
-tests/        不依赖私有数据集的离线测试
+tests/        不依赖私有数据集与付费 API 的离线测试
 web/          React Web 控制台与内置回放
 ```
 
 ## ⚠️ 适用范围与限制
 
-- 不做真实支付、退款、邮件、物流面单或真人坐席接入，全部运行在本地沙箱中。
-- API 没有生产级鉴权／RBAC，CORS 面向本地使用；请勿直接暴露到公网。
-- 守卫谓词有限，不会核验每一句自然语言声明；记忆永远不是授权来源。
-- τ² 剩余失败主要来自多动作推理、凭陈旧工具结果作答，以及用户模拟器偏离。
+- **本地研究沙箱**：不做真实支付、退款、邮件、物流面单或真人坐席接入，**未部署至真实生产环境**。
+- **无生产级鉴权**：API 没有生产级认证／RBAC，CORS 面向本地使用，请勿直接暴露至公网。
+- **已知前缀缓存边界**：多 Agent 在长对话中切换角色（`billing` ↔ `general`/`technical`）时，因工具集差异会重写历史工具块导致云端 Prefix Cache 跌落；当前不宣称上下文优化带来端到端整体费用下降。
+- **进程内缓存范围**：`ScopedReadCache` 为进程内局部缓存（结合 SQLite 跨进程 `revision` 校验），多实例水平扩展需搭配会话粘性路由或外置版本存储。
+- **守卫与样本边界**：回复守卫谓词与活锁恢复语义均为有限启发式规则；小规模配对实测（如 24 题）仅作工程诊断，不能用于证明全量基准准确率不变。
 
 ## 🤝 参与贡献
 

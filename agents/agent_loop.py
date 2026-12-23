@@ -11,6 +11,7 @@ import inspect
 import json
 import logging
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -156,8 +157,23 @@ async def _run_tool_loop(
     revisions_left = 1
     serial_read = set(getattr(agent, "serial_read_tools", ()) or ())
 
+    read_only_tools = set(getattr(agent, "read_only_tools", ()) or serial_read)
+    read_cap = getattr(agent, "max_read_only_rounds", None)
+    write_cap = getattr(agent, "max_write_rounds", None)
+    total_cap = getattr(agent, "max_total_rounds", None)
+    repeat_cap = getattr(agent, "max_repeat_same_call", None)
+    tiered = any(cap is not None for cap in (read_cap, write_cap, total_cap))
+    if tiered:
+        max_rounds = max(1, int(total_cap or max_rounds))
+    read_rounds_used = write_rounds_used = 0
+    call_counts: Counter[tuple[str, str]] = Counter()
+
     def result(content: str) -> LoopResult:
         return LoopResult(content, list(tools_used), list(tool_traces), knowledge_hits, ctx.spans)
+
+    def budget_error(reason: str, limit: int) -> LoopError:
+        ctx.spans.append({"kind": "budget", "agent": agent_name, "blocked_by": reason, "limit": limit})
+        return LoopError(f"{agent_name} 工具调用超过最大轮数 ({reason}={limit})", result(""))
 
     try:
         for _ in range(max_rounds):
@@ -196,6 +212,17 @@ async def _run_tool_loop(
                     messages.append({"role": "user", "content": [{"type": "text", "text": feedback}]})
                     continue
                 return result(draft)
+
+            # 身份绑定等状态操作及混合批次均占用写配额，整批执行前检查。
+            if tiered:
+                if all(block_value(b, "name") in read_only_tools for b in tool_uses):
+                    if read_cap is not None and read_rounds_used >= read_cap:
+                        raise budget_error("max_read_only_rounds", read_cap)
+                    read_rounds_used += 1
+                else:
+                    if write_cap is not None and write_rounds_used >= write_cap:
+                        raise budget_error("max_write_rounds", write_cap)
+                    write_rounds_used += 1
 
             assistant_blocks = plain_blocks(resp.content)
             messages.append({"role": "assistant", "content": assistant_blocks})
@@ -240,6 +267,15 @@ async def _run_tool_loop(
                             # 参数校验在执行前失败，同样确定未执行，不登记为结果不明。
                             call_success, result_success, not_executed = False, False, True
                             error_text = str(ex)
+                    if call_success and repeat_cap and repeat_cap > 0:
+                        key = (name, json.dumps(args, sort_keys=True, ensure_ascii=False, default=str))
+                        if call_counts[key] >= repeat_cap:
+                            call_success, result_success, not_executed = False, False, True
+                            blocked_by = "repeat_tool_call"
+                            error_text = ("Reuse the previous result instead of repeating this identical call. "
+                                          "请复用上次结果，勿重复相同调用。")
+                        else:
+                            call_counts[key] += 1
                     if reason or not_executed:
                         value = {"success": False, "error": error_text}
                     else:
@@ -301,6 +337,8 @@ async def _run_tool_loop(
                 stop = hook.stop_response(ctx)
                 if stop:
                     return result(stop)
+        if tiered:
+            raise budget_error("max_total_rounds", max_rounds)
         raise LoopError(f"{agent_name} 工具调用超过最大轮数", result(""))
     except LoopError:
         raise

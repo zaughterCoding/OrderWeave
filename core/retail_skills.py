@@ -88,7 +88,16 @@ class RetailSkillLibrary:
 
     def tool_spec(self) -> AgentToolSpec:
         def handler(req: Any, args: Dict[str, Any]) -> Dict[str, Any]:
-            return self.load(args.get("name", ""))
+            store = getattr(req, "skill_store", None)
+            if store is None:
+                return self.load(args.get("name", ""))
+            session = (req.user_id, req.conv_id)
+            cstate = store.context_state(*session)
+            cut = max(int(cstate.get("elided_upto_turn") or 0), int((cstate.get("summary") or {}).get("upto_turn") or 0))
+            return store.read_cache.read(
+                (*session, store.bound_user_id(*session)), SKILL_TOOL, args,
+                req.turn, cut, lambda: self.load(args.get("name", "")),
+            )
 
         return AgentToolSpec(
             name=SKILL_TOOL,

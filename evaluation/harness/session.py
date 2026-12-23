@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+from collections import Counter
 import argparse
 import asyncio
 import json
@@ -89,28 +90,30 @@ def _raw(response: Any) -> Dict[str, Any]:
 
 
 def ledger_cost(path: Path) -> Dict[str, Any]:
-    import sqlite3
+    from evaluation.harness.diagnose import ledger
+
     if not path.exists():
         return {}
-    with sqlite3.connect(str(path)) as connection:
-        rows = connection.execute(
-            "SELECT stage, COUNT(*), COALESCE(SUM(actual_cny),0), COALESCE(SUM(input_tokens),0),"
-            " COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(output_tokens),0),"
-            " SUM(CASE WHEN status!='success' THEN 1 ELSE 0 END) FROM entries GROUP BY stage").fetchall()
-    stages = {r[0]: {"requests": r[1], "cny": round(r[2], 8), "input_tokens": r[3],
-                     "cache_read_tokens": r[4], "output_tokens": r[5], "non_success": r[6]} for r in rows}
+    book = ledger(path)
+    stages = {k: dict(v, cny=round(v["cny"], 8)) for k, v in book["stages"].items()}
 
     def total(keys):
         return round(sum(v["cny"] for k, v in stages.items() if keys(k)), 8)
-    return {"stages": stages, "system_cny": total(lambda k: k not in {"user", "judge"}),
+    return {"models": book["per_model"], "pricing_digest": book["pricing_digest"],
+            "stage_models": book["stage_models"], "stages": stages, "system_cny": total(lambda k: k not in {"user", "judge"}),
             "user_cny": total(lambda k: k == "user"), "judge_cny": total(lambda k: k == "judge"),
             "total_cny": total(lambda k: True)}
 
 
-async def run_session(args: argparse.Namespace) -> Dict[str, Any]:
-    cfg.load_env()
+async def run_session(args: argparse.Namespace, *, inner_client=None, user_factory=None,
+                      eval_factory=None, settings=None) -> Dict[str, Any]:
+    if settings is None:
+        cfg.load_env()
+    from agents.retail_routing import StageModelRouting
+    from monitor import live_events
     from agents.retail_runtime import RetailRuntimeConfig, build_retail_runtime
     from core.llm_utils import extract_text_content
+    from evaluation.retail_budget import BudgetStopExceeded
     from evaluation.tau_bridge import BridgeError, UserSimulatorBridge, to_anthropic_kwargs
     from evaluation.tau_eval_bridge import EvalBridge
 
@@ -122,14 +125,28 @@ async def run_session(args: argparse.Namespace) -> Dict[str, Any]:
         shutil.move(str(case_dir), str(case_dir.with_name(case_dir.name + ".aborted-" + str(int(time.time())))))
     case_dir.mkdir(parents=True)
     profile = cfg.PROFILES[args.profile]
-    model = cfg.model_settings()
+    model = cfg.model_settings() if settings is None else settings
+    table = model.get("pricing_table")
+    primary = table[model["model"]] if table else None
+    aux = model.get("aux_model")
+    if profile.routed_stages and (not table or aux not in table or aux == model["model"]):
+        raise ValueError("Routed profile requires a distinct priced auxiliary model")
+    routing = StageModelRouting(model["model"], dict.fromkeys(profile.routed_stages, aux))
+    fallbacks = []
+
+    def observe(event):
+        if event["kind"] == "routing" and event["name"] == "fallback":
+            fallbacks.append(event["data"])
+
     ledger_path = case_dir / "ledger.sqlite"
     runtime_config = RetailRuntimeConfig(
         db_path=case_dir / "retail.sqlite", seed_path=cfg.SEED_PATH, policy_path=cfg.POLICY_PATH,
         knowledge_path=case_dir / "unused-knowledge.jsonl", knowledge_collection="harness_unused",
         ledger_path=ledger_path, event_log_path=case_dir / "events.jsonl",
-        budget_cny=cfg.SESSION_BUDGET_CNY, input_price_cny_per_mtok=cfg.INPUT_CNY_PER_MTOK,
-        output_price_cny_per_mtok=cfg.OUTPUT_CNY_PER_MTOK, model=model["model"], base_url=model["base_url"],
+        budget_cny=cfg.SESSION_BUDGET_CNY, routing=routing, pricing_table=table,
+        input_price_cny_per_mtok=primary.input_cny_per_mtok if primary else cfg.INPUT_CNY_PER_MTOK,
+        output_price_cny_per_mtok=primary.output_cny_per_mtok if primary else cfg.OUTPUT_CNY_PER_MTOK,
+        model=model["model"], base_url=model["base_url"],
         redis_url="", chroma_host="127.0.0.1", chroma_port=0, chroma_path=case_dir / "chroma",
         case_id=f"{args.task_id}-t{args.trial}", run_id=args.run_id, profile_enabled=False,
         memory_key_prefix=f"harness:{args.run_id}:", memory_collection_suffix="_harness",
@@ -141,7 +158,7 @@ async def run_session(args: argparse.Namespace) -> Dict[str, Any]:
         model_thinking=profile.thinking, context_mode=profile.context_mode,
         skill_mode=profile.skill_mode, task_facts=profile.task_facts,
         publish_revision=profile.publish_revision, request_plan=profile.request_plan)
-    runtime = build_retail_runtime(runtime_config)
+    runtime = build_retail_runtime(runtime_config, inner_client=inner_client)
     await runtime.start()
     user_client = runtime.client.for_stage("user")
     judge_client = runtime.client.for_stage("judge")
@@ -150,7 +167,7 @@ async def run_session(args: argparse.Namespace) -> Dict[str, Any]:
         response = await client.messages.create(**to_anthropic_kwargs(event["request"]))
         return {"content": extract_text_content(response.content), "usage": _usage(response), "raw_data": _raw(response)}
 
-    user_bridge = UserSimulatorBridge(
+    user_bridge = (user_factory or UserSimulatorBridge)(
         python_exe=cfg.TAU_PYTHON, worker_path=cfg.USER_WORKER, data_dir=cfg.TAU_DATA,
         tasks_path=args.tasks, task_id=args.task_id, llm=model["user_model"],
         max_tokens=cfg.USER_MAX_TOKENS, temperature=0.0, seed=cfg.SEED + int(args.trial),
@@ -182,7 +199,11 @@ async def run_session(args: argparse.Namespace) -> Dict[str, Any]:
             turns.append(turn)
             turn_started = time.monotonic()
             try:
-                result = await runtime.service.handle_turn(text, client_id, conv_id)
+                with live_events.capture(observe):
+                    result = await runtime.service.handle_turn(text, client_id, conv_id)
+            except BudgetStopExceeded as exc:
+                termination, detail = "BUDGET_STOP", str(exc)
+                break
             except Exception as exc:
                 termination, detail = "AGENT_ERROR", f"{type(exc).__name__}: {exc}"
                 break
@@ -220,7 +241,7 @@ async def run_session(args: argparse.Namespace) -> Dict[str, Any]:
 
     eval_result: Dict[str, Any] = {}
     eval_error = ""
-    bridge = EvalBridge(
+    bridge = (eval_factory or EvalBridge)(
         python_exe=cfg.TAU_PYTHON, worker_path=cfg.EVAL_WORKER, data_dir=cfg.TAU_DATA,
         tasks_path=args.tasks, task_id=args.task_id, snapshot_path=case_dir / "snapshot-after.json",
         trajectory_path=case_dir / "trajectory.json", judge_model=model["judge_model"],
@@ -240,7 +261,17 @@ async def run_session(args: argparse.Namespace) -> Dict[str, Any]:
     nl_reward = 1.0 if nl.get("status") == "NOT_APPLICABLE" else nl.get("reward") if nl.get("status") == "OK" else None
     reward = None if db_reward is None or nl_reward is None else float(db_reward) * float(nl_reward)
     valid, success = classify(termination, reward, eval_error)
+    cost = ledger_cost(ledger_path)
+    routed_calls = sum(cost["stage_models"].get(k, {}).get(aux, 0) for k in profile.routed_stages)
     result = {
+        "routing": {
+            "configured_stages": list(profile.routed_stages), "stage_models": dict(routing.stage_models),
+            "model_calls": {k: v["requests"] for k, v in cost["models"].items()},
+            "stage_calls": cost["stage_models"], "routed_calls": routed_calls,
+            "fallbacks": fallbacks, "fallback_count": len(fallbacks),
+            "fallback_reasons": Counter(e["reason"] for e in fallbacks),
+            "routing_fallback_rate": len(fallbacks) / routed_calls if routed_calls else 0,
+        },
         "suite": args.suite, "task_id": args.task_id, "trial": int(args.trial), "profile": args.profile,
         "valid": valid, "success": success, "reward": reward,
         "db_reward": db_reward, "nl_reward": nl_reward, "db_status": db.get("status"), "nl_status": nl.get("status"),
@@ -249,7 +280,7 @@ async def run_session(args: argparse.Namespace) -> Dict[str, Any]:
         "termination": termination, "termination_detail": detail, "turns": len(turns), "steps": steps,
         "tool_errors": errors, "turn_latency_ms": latencies, "duration_ms": round((time.monotonic() - started) * 1000, 1),
         "safety": safety_checks(events), "changed": changed_keys(before, after),
-        "cost": ledger_cost(ledger_path), "model": model["model"],
+        "cost": cost, "model": model["model"],
         "finished_at": datetime.now(timezone.utc).isoformat()}
     write_json(case_dir / "result.json", result)
     return result

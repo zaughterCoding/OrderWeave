@@ -1,4 +1,4 @@
-"""零售退货的持久化工作图；业务授权始终由 RetailStore 核验。"""
+"""零售客服的持久化工作图；业务授权始终由 RetailStore 核验。"""
 from __future__ import annotations
 
 import hashlib
@@ -25,6 +25,23 @@ from mcp_tools.retail_store import evaluate_confirmation
 from monitor import live_events
 
 
+_ACTION_NAMES = {
+    "return": ("return requests", "退货申请"),
+    "exchange": ("exchange requests", "换货申请"),
+    "cancel": ("order cancellations", "取消订单"),
+    "modify_items": ("order item changes", "修改订单商品"),
+    "modify_address": ("shipping address changes", "修改收货地址"),
+    "modify_payment": ("payment method changes", "修改支付方式"),
+    "modify_user_address": ("account address changes", "修改默认地址"),
+}
+
+
+class WriteScope(TypedDict):
+    turn: int
+    after_event_id: int
+    displayed: list[str]
+
+
 class RetailGraphState(TypedDict, total=False):
     current_task: str
     phase: str
@@ -32,6 +49,7 @@ class RetailGraphState(TypedDict, total=False):
     current_input: str
     turn: int
     pending_refs: list[str]
+    write_scope: WriteScope | None
     route: str
     result: dict[str, Any]
     node_path: list[str]
@@ -228,8 +246,11 @@ class RetailWorkflow:
         call["business_ms"] = (time.perf_counter() - started) * 1000
         call["context"] = context
         refs = [str(p["op_id"]) for p in context["pending_before"]]
+        scope = WriteScope(turn=context["turn"], after_event_id=context["first_event_id"],
+                           displayed=[str(p["op_id"]) for p in context["pending_before"]
+                                      if p["status"] == "displayed"])
         return self._step(state, "prepare_state", phase="prepared", turn=context["turn"],
-                          current_task="return" if refs else "retail", pending_refs=refs)
+                          current_task="return" if refs else "retail", pending_refs=refs, write_scope=scope)
 
     async def _route_agent(self, state):
         context = self._call.get()["context"]
@@ -305,6 +326,7 @@ class RetailWorkflow:
             extra["handoff"] = build_role_handoff(self.service.store, call["context"]["request"],
                                                  old.get("previous_role"), old["to_role"])
         return self._step(state, "update_result", **extra, phase="waiting" if waiting else "complete",
+                          write_scope=state.get("write_scope") if unknown else None,
                           current_task="return" if pending or result.prepared_op_ids or state.get("current_task") == "return" else "retail",
                           waiting_reason="return_confirmation" if waiting else "",
                           pending_refs=[str(p["op_id"]) for p in pending],
@@ -327,18 +349,26 @@ class RetailWorkflow:
         from agents.retail_agent import RetailTurnResult
         call = self._call.get()
         # 非等待点崩溃可能已完成写入：只读权威事件，不重跑 Agent 或工具。
-        events = self.service.store.list_events(call["user"], call["conv"])
-        known = [e for e in events if e["event_type"] == "return_requested"]
+        # 旧检查点缺少边界时无法归因；查不到也不能推断工具未执行。
+        scope = state.get("write_scope")
+        counts = self.service.store.verified_operations(call["user"], call["conv"], **scope) if scope else {}
         pending = self.service.store.active_pending(call["user"], call["conv"])
-        text = ("Execution was interrupted. Business records were checked; no tools were replayed. "
-                if self.service.language == "en" else "上次执行中断，已核对业务记录，本轮未重放工具。")
-        text += (f" Verified return operations: {len(known)}. Please query the order before continuing."
-                 if self.service.language == "en" else f"本会话已记录退货申请 {len(known)} 笔；请先查询订单核实后再继续。")
+        english = self.service.language == "en"
+        details = ", ".join(f"{names[0 if english else 1]} × {counts[kind]}"
+                            for kind, names in _ACTION_NAMES.items() if kind in counts)
+        if english:
+            status = (f"Verified in the interrupted turn: {details}." if details else
+                      "I could not verify any completed changes for the interrupted turn.")
+            text = f"{status} No tools were replayed. Check your order or account before continuing."
+        else:
+            status = f"上次中断的轮次中，已核实记录为 {details}。" if details else "暂时无法核实上次中断轮次的办理结果。"
+            text = f"{status}本轮未重放工具，请先核对订单或账户再继续。"
         call["result"] = RetailTurnResult(response=text, success=False, agent_type=AgentType.RETAIL,
                                         request_id=str(uuid.uuid4()),
                                         turn=self.service.store.current_turn(call["user"], call["conv"]), latency_ms=0)
-        return self._step(state, "recover_result", phase="reconciled", waiting_reason="",
-                          pending_refs=[str(p["op_id"]) for p in pending], result={"verified_operations": len(known)})
+        return self._step(state, "recover_result", phase="reconciled", waiting_reason="", write_scope=None,
+                          pending_refs=[str(p["op_id"]) for p in pending],
+                          result={"verified_operations": sum(counts.values()), "operation_counts": counts})
 
     async def handle_turn(self, message, client_user_id, conv_id):
         await self.start()
@@ -357,16 +387,21 @@ class RetailWorkflow:
                 unknown = (snapshot.values.get("result") or {}).get("unknown", False)
                 has_interrupt = any(task.interrupts for task in snapshot.tasks)
                 resumed = snapshot.next == ("wait_user",) and has_interrupt and not unknown
-                recovering = (bool(snapshot.next) and not resumed) or unknown
+                recovering = ((bool(snapshot.next) and not resumed) or unknown
+                              or snapshot.values.get("phase") == "recovering")
                 if recovering:
-                    # 结束未完成的调度位置，转只读核实；不执行其悬挂节点。
-                    await self._graph.aupdate_state(config, {}, as_node="recover_result")
+                    # 清除悬挂调度时同时留下恢复标记，两个调用之间再次崩溃也只读核实。
+                    await self._graph.aupdate_state(config, {"phase": "recovering"}, as_node="recover_result")
                 value = Command(resume=message) if resumed else {
                     "current_input": message, "phase": "recovering" if recovering else "input",
+                    "write_scope": snapshot.values.get("write_scope") if recovering else None,
                     "node_path": [], "waiting_reason": "", "result": {}, "pending_refs": [],
                     **(self._reset_roles(call) if self._uses_roles() else {}),
                 }
-                output = await self._graph.ainvoke(value, config)
+                # 新准备的动作不能同轮执行；仅存在已展示详情或正在核对时同步落盘。
+                can_write = any(p["status"] == "displayed" for p in call["pending_at_entry"])
+                durability = "sync" if recovering or can_write else "async"
+                output = await self._graph.ainvoke(value, config, durability=durability)
                 snapshot = await self._graph.aget_state(config)
             result = call["result"]
             elapsed = (time.perf_counter() - started) * 1000
@@ -378,6 +413,8 @@ class RetailWorkflow:
                                "tool_calls": len(result.tool_traces),
                                "model_calls": summary()["requests"] - requests_before if summary else None,
                                "next": list(snapshot.next)}
+            if recovering:
+                result.workflow["reconciliation"] = output["result"]
             if self._uses_roles():
                 result.workflow.update(active_role=output.get("active_role", ""),
                     handoffs=call.get("handoffs", []), role_handoff=output.get("handoff", {}))

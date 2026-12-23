@@ -249,7 +249,8 @@ def retail_tools(
 
     def get_product_details(req: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         return store.get_product_details(
-            req.user_id, req.conv_id, str(args.get("product_id", ""))
+            req.user_id, req.conv_id, str(args.get("product_id", "")),
+            include_unavailable=args.get("include_unavailable") is True
         )
 
     def calculate(req: Any, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -379,6 +380,7 @@ def retail_tools(
                 "replace the order price and do not establish return eligibility.",
             ),
             {
+                "include_unavailable": {"type": "boolean", "default": False},
                 "product_id": {
                     "type": "string",
                     "description": _desc(lang, "商品编号", "Product id"),
@@ -461,6 +463,33 @@ def retail_tools(
         tools["search_knowledge_base"] = retail_knowledge_tool(
             tool_manager, support_enabled=support_enabled
         )
+    from dataclasses import replace
+    from memory.read_cache import READS
+    from mcp_tools.retail_store import normalize_order_id
+
+    def _cutoff(cstate: Dict[str, Any]) -> int:
+        return max(int(cstate.get("elided_upto_turn") or 0), int((cstate.get("summary") or {}).get("upto_turn") or 0))
+
+    def cached(spec):
+        def handler(req, args):
+            client, conv = req.user_id, req.conv_id
+            key = dict(args)
+            if spec.name == "get_order_details":
+                key["order_id"] = normalize_order_id(args.get("order_id"))
+            if spec.name == "get_user_details":
+                key = {}
+            scope, revision = store.read_scope(client, conv, spec.name, key)
+            if not scope:
+                return spec.handler(req, args)
+            return store.read_cache.read(
+                scope, spec.name, key, store.current_turn(client, conv),
+                _cutoff(store.context_state(client, conv)),
+                lambda: spec.handler(req, args), revision,
+            )
+        return replace(spec, handler=handler)
+
+    for name in READS.intersection(tools):
+        tools[name] = cached(tools[name])
     return tools
 
 

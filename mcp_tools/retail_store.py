@@ -219,6 +219,26 @@ def _to_cents(value: Any) -> int:
     return int((amount * 100).to_integral_value(rounding=ROUND_HALF_UP))
 
 
+def _items_total_cents(order):
+    return sum(_to_cents(item["price"]) for item in order["items"])
+
+
+def _payment_check(payment_id, order, user, preview):
+    method = user["payment_methods"][payment_id]
+    history = order.get("payment_history") or []
+    check = {
+        "payment_method_id": payment_id,
+        "source": method.get("source"),
+        "is_original_payment": bool(history) and payment_id == history[0]["payment_method_id"],
+    }
+    if check["source"] == "gift_card":
+        balance = _to_cents(method["balance"])
+        charge = _to_cents(preview.get("price_difference", preview.get("amount", 0)))
+        refund = _to_cents(preview.get("refund_amount", 0))
+        check.update(balance_before=balance / 100, projected_balance_after=(balance - charge + refund) / 100)
+    return check
+
+
 def _fmt_cents(cents: int) -> str:
     sign = "-" if cents < 0 else ""
     cents = abs(int(cents))
@@ -632,6 +652,9 @@ class RetailStore:
         if self.language not in {"zh", "en"}:
             raise RetailStoreError(f"不支持的语言: {language}")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        from memory.read_cache import ScopedReadCache
+
+        self.read_cache = ScopedReadCache()
         self._initialize()
 
     def _t(self, zh: str, en: str) -> str:
@@ -796,6 +819,9 @@ class RetailStore:
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (client_user_id, conv_id)
             );
+            CREATE TABLE IF NOT EXISTS livelock_state (
+                client_user_id TEXT NOT NULL, conv_id TEXT NOT NULL, payload_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL, PRIMARY KEY (client_user_id, conv_id));
             CREATE TABLE IF NOT EXISTS retail_dialogue (
                 client_user_id TEXT NOT NULL,
                 conv_id TEXT NOT NULL,
@@ -843,6 +869,7 @@ class RetailStore:
                 turn INTEGER NOT NULL,
                 op_id TEXT NOT NULL,
                 approved INTEGER NOT NULL,
+                category TEXT,
                 source TEXT NOT NULL,
                 reason TEXT NOT NULL,
                 created_at TEXT NOT NULL,
@@ -868,6 +895,12 @@ class RetailStore:
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (client_user_id, conv_id)
             );
+            CREATE TABLE IF NOT EXISTS tool_facts (
+                client_user_id TEXT NOT NULL,
+                conv_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                PRIMARY KEY (client_user_id, conv_id)
+            );
             CREATE TABLE IF NOT EXISTS context_state (
                 client_user_id TEXT NOT NULL,
                 conv_id TEXT NOT NULL,
@@ -885,6 +918,9 @@ class RetailStore:
             );
             """
         )
+
+        if "category" not in {row[1] for row in connection.execute("PRAGMA table_info(confirmation_decisions)")}:
+            connection.execute("ALTER TABLE confirmation_decisions ADD COLUMN category TEXT")
 
     def _import_seed(
         self,
@@ -1084,6 +1120,28 @@ class RetailStore:
         pairs = json.loads(row["payload_json"]) if row else []
         return {**(pairs[-1].get("response_guard") or {}), "turn": pairs[-1].get("turn")} if pairs else {}
 
+    def load_livelock_state(self, user, conv):
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT payload_json FROM livelock_state WHERE client_user_id=? AND conv_id=?",
+                             (user, conv)).fetchone()
+            return json.loads(row[0]) if row else {}
+
+    def save_livelock_state(self, user, conv, state):
+        with self._tx() as db:
+            db.execute("INSERT OR REPLACE INTO livelock_state VALUES (?,?,?,?)",
+                       (user, conv, json.dumps(state), _now()))
+
+    def prepare_version(self, client, conv, kind, args):
+        with closing(self._connect()) as db:
+            user_id = self._require_binding(db, client, conv)
+            _, order, user = self._action_target(db, kind, args, user_id)
+            return user_id, self._fingerprint(order, user)
+
+    def turn_actions(self, client, conv, turn):
+        with closing(self._connect()) as db:
+            return db.execute("SELECT * FROM pending_actions WHERE client_user_id=? AND conv_id=? "
+                              "AND prepared_turn=? ORDER BY rowid", (client, conv, turn)).fetchall()
+
     def save_visible_turn(self, client_user_id: str, conv_id: str, turn: int, message: str, reply: str,
                           *, response_guard: Optional[Dict[str, Any]] = None) -> None:
         """每会话只保留两轮，同一轮重复收口不追加历史。"""
@@ -1093,7 +1151,11 @@ class RetailStore:
             pairs = json.loads(row["payload_json"]) if row else []
             pairs = [p for p in pairs if p.get("turn") != turn]
             pairs.append({"turn": turn, "user": message[:2000], "assistant": reply[:2000],
-                          "response_guard": {key: response_guard[key] for key in ("recovery_signature", "recovery_count")
+                          "response_guard": {key: response_guard[key] for key in (
+                              "recovery_signature", "recovery_count", "no_progress_signature", "no_progress_count",
+                              "livelock_phase", "livelock_reason", "livelock_fp",
+                              "no_progress_action", "cancelled_pending_op_ids", "stopped_goal_ids", "handoff_id",
+                              "closed_order_ids", "closed_user_message", "last_no_progress_tokens", "model_calls_skipped")
                                              if response_guard and key in response_guard}})
             connection.execute("INSERT INTO retail_dialogue VALUES (?,?,?) ON CONFLICT(client_user_id,conv_id) DO UPDATE SET payload_json=excluded.payload_json",
                 (client_user_id, conv_id, json.dumps(pairs[-2:], ensure_ascii=False)))
@@ -1149,6 +1211,21 @@ class RetailStore:
                 "INSERT INTO request_plan VALUES (?,?,?,?,?) ON CONFLICT(client_user_id,conv_id) DO UPDATE SET"
                 " payload_json=excluded.payload_json, processed_turn=excluded.processed_turn, updated_at=excluded.updated_at",
                 (client_user_id, conv_id, json.dumps(plan, ensure_ascii=False), int(turn), _now()))
+
+    def tool_facts(self, client_user_id: str, conv_id: str) -> Dict[str, Any]:
+        from memory.tool_facts import empty_tool_facts
+
+        with closing(self._connect()) as connection:
+            row = connection.execute("SELECT payload_json FROM tool_facts WHERE client_user_id=? AND conv_id=?",
+                                     (client_user_id, conv_id)).fetchone()
+        return json.loads(row["payload_json"]) if row else empty_tool_facts()
+
+    def save_tool_facts(self, client_user_id: str, conv_id: str, facts: Dict[str, Any]) -> None:
+        with self._tx() as connection:
+            connection.execute(
+                "INSERT INTO tool_facts VALUES (?,?,?) ON CONFLICT(client_user_id,conv_id)"
+                " DO UPDATE SET payload_json=excluded.payload_json",
+                (client_user_id, conv_id, json.dumps(facts, ensure_ascii=False)))
 
     def context_state(self, client_user_id: str, conv_id: str) -> Dict[str, Any]:
         """上下文压缩锚点与 token 换算系数；只影响模型看到的历史，不影响业务授权。"""
@@ -1381,6 +1458,25 @@ class RetailStore:
             (order_id, user_id),
         ).fetchone()
 
+    def read_scope(self, client: str, conv: str, name: str, args: Dict[str, Any]):
+        """Recheck binding/ownership even on hits. Detect writes by other store instances."""
+        bound = self.bound_user_id(client, conv)
+        if name not in ("get_user_details", "get_order_details"):
+            return (client, conv, bound), None
+        with closing(self._connect()) as db:
+            oid = args.get("order_id")
+            if not bound or (name == "get_order_details" and not self._order_row(db, oid, bound)):
+                return None, None
+            # Observe commits from other processes, including the same session.
+            row = db.execute(
+                "SELECT max(event_id), max(CASE WHEN order_id=? THEN event_id END) "
+                "FROM retail_events WHERE retail_user_id=? "
+                "AND (event_type='return_requested' OR event_type LIKE '%_executed')",
+                (oid, bound),
+            ).fetchone()
+            revision = {"user": row[0], "order": row[1]}
+        return (client, conv, bound), revision
+
     def get_order_details(
         self,
         client_user_id: str,
@@ -1419,6 +1515,14 @@ class RetailStore:
             "success": True,
             "order": order,
             "order_version": int(row["version"]),
+            "summary": {
+                "item_count": len(order["items"]),
+                "items_total": _items_total_cents(order) / 100,
+                "net_paid": sum(
+                    _to_cents(entry["amount"]) * (-1 if entry["transaction_type"] == "refund" else 1)
+                    for entry in history
+                ) / 100,
+            },
             "original_payment_method_id": original_id,
             "original_payment_description": _payment_label(
                 original, original_id, self.language
@@ -1432,6 +1536,7 @@ class RetailStore:
         client_user_id: str,
         conv_id: str,
         product_id: str,
+        include_unavailable: bool = True,  # Legacy direct callers require the full catalog.
     ) -> Dict[str, Any]:
         """商品目录是公开资料；用户和订单仍按绑定身份限制。"""
         product_key = str(product_id or "").strip()
@@ -1450,7 +1555,18 @@ class RetailStore:
                 "success": False,
                 "error": self._t("商品记录不存在", "The product record does not exist"),
             }
-        return {"success": True, "product": json.loads(row["payload"])}
+        product = json.loads(row["payload"])
+        variants = product.get("variants") or {}
+        prices = [_to_cents(v["price"]) for v in variants.values() if v.get("available")]
+        summary = {
+            "total_variants": len(variants),
+            "available_count": len(prices),
+            "unavailable_count": len(variants) - len(prices),
+            "min_available_price": min(prices) / 100 if prices else None,
+            "max_available_price": max(prices) / 100 if prices else None,
+        }
+        result = {"success": True, "product": product, "summary": summary}
+        return result if include_unavailable else compact_catalog(result)
 
     # ── 退货准备与确认 ───────────────────────────────────────────────────
 
@@ -1522,6 +1638,29 @@ class RetailStore:
     def executed_event(cls, kind: str) -> str:
         # 退货沿用原事件名，便于既有恢复核对和评测统计。
         return "return_requested" if kind == "return" else f"{cls._EVENT_PREFIX[kind]}_executed"
+
+    def verified_operations(self, client_user_id: str, conv_id: str, turn: int,
+                            after_event_id: int, displayed: Sequence[str]) -> Dict[str, int]:
+        """只认可本轮开始前已展示，且同一会话已提交操作流水和执行事件的写入。"""
+        candidates = set(displayed)
+        counts: Dict[str, int] = {}
+        if not candidates:
+            return counts
+        with closing(self._connect()) as connection:
+            # 单条查询使用同一读快照，不读取地址、付款信息或事件正文。
+            rows = connection.execute(
+                "SELECT e.op_id, e.event_type, a.kind FROM retail_events e"
+                " JOIN action_operations a ON a.op_id=e.op_id AND a.client_user_id=e.client_user_id"
+                " AND a.conv_id=e.conv_id AND a.retail_user_id=e.retail_user_id"
+                " JOIN sessions s ON s.client_user_id=e.client_user_id AND s.conv_id=e.conv_id"
+                " WHERE e.client_user_id=? AND e.conv_id=? AND e.event_id>? AND s.turn_count=?",
+                (client_user_id, conv_id, after_event_id, turn))
+            for op_id, event_type, kind in rows:
+                if (op_id in candidates and kind in self._EVENT_PREFIX
+                        and event_type == self.executed_event(kind)):
+                    candidates.remove(op_id)
+                    counts[kind] = counts.get(kind, 0) + 1
+        return counts
 
     @staticmethod
     def _fingerprint(order: Optional[Dict[str, Any]], user: Dict[str, Any]) -> str:
@@ -1600,6 +1739,7 @@ class RetailStore:
             products = preview.get("new_items") or []
             lines.append("New items:" if english else "新商品：")
             lines += [item_line(i) for i in products]
+            lines.extend(preview.get("warnings", []))
             diff = preview.get("price_difference", 0)
             lines.append((f"Price difference: {_fmt_usd(_to_cents(abs(diff)))} "
                           + ("to pay" if diff > 0 else "to refund" if diff < 0 else "")) if english else
@@ -1611,6 +1751,13 @@ class RetailStore:
                           "(based on the order price; this is not a completed refund)") if english else
                          f"预计申请金额：¥{_fmt_cents(_to_cents(preview['refund_amount']))}（按订单成交价计算，不代表已到账）")
             lines.append(("Refund destination: " if english else "退款去向：") + method(args["payment_method_id"]))
+            total = _to_cents(preview["order_items_total"])
+            remaining = _to_cents(preview["remaining_items_total"])
+            count = preview["remaining_item_count"]
+            lines.append(self._t(
+                f"订单商品总额：¥{_fmt_cents(total)}，剩余 {count} 件商品合计：¥{_fmt_cents(remaining)}",
+                f"Order items total: {_fmt_usd(total)}. Remaining items total: {_fmt_usd(remaining)} (count: {count})",
+            ))
         if kind == "cancel":
             lines.append(("Reason: " if english else "取消原因：") + args["reason"])
             lines.append((f"Refund amount: {_fmt_usd(_to_cents(preview['refund_amount']))} to the original payment methods"
@@ -1660,21 +1807,26 @@ class RetailStore:
             result.append(item)
         return result
 
-    def cancel_pending(self, client_user_id: str, conv_id: str, reason: str = "user_cancelled") -> int:
+    def cancel_pending_op(self, client_user_id: str, conv_id: str, op_id: str, reason: str) -> bool:
+        return bool(self.cancel_pending(client_user_id, conv_id, reason, op_id=op_id))
+
+    def cancel_pending(self, client_user_id: str, conv_id: str, reason: str = "user_cancelled",
+                       *, op_id: Optional[str] = None) -> int:
         """取消本会话尚未执行的待确认动作；不修改订单或用户资料。"""
-        now = _now()
+        where = " WHERE client_user_id=? AND conv_id=? AND status IN ('prepared', 'displayed')"
+        params = (client_user_id, conv_id)
+        if op_id is not None:
+            where += " AND op_id=?"
+            params += (op_id,)
         try:
             with self._tx() as connection:
                 rows = connection.execute(
-                    "SELECT op_id, retail_user_id, order_id, kind FROM pending_actions"
-                    " WHERE client_user_id=? AND conv_id=? AND status IN ('prepared', 'displayed')",
-                    (client_user_id, conv_id)).fetchall()
+                    "SELECT op_id, retail_user_id, order_id, kind FROM pending_actions" + where, params).fetchall()
                 if not rows:
                     return 0
                 connection.execute(
-                    "UPDATE pending_actions SET status='cancelled', updated_at=?, note=?"
-                    " WHERE client_user_id=? AND conv_id=? AND status IN ('prepared', 'displayed')",
-                    (now, f"cancelled: {str(reason or 'user_cancelled')[:120]}", client_user_id, conv_id))
+                    "UPDATE pending_actions SET status='cancelled', updated_at=?, note=?" + where,
+                    (_now(), f"cancelled: {str(reason or 'user_cancelled')[:120]}", *params))
                 for row in rows:
                     self._event(connection, client_user_id, conv_id, row["retail_user_id"],
                                 f"{self._EVENT_PREFIX[row['kind']]}_cancelled",
@@ -1706,12 +1858,15 @@ class RetailStore:
         """保存本轮由真实用户消息得出的确认判定；执行时只认同一轮的判定。"""
         with self._tx() as connection:
             for decision in decisions:
+                approved = decision.get("approved") is True
+                category = decision.get("category") or ("unconditional_approve" if approved else "ambiguous")
                 connection.execute(
                     "INSERT OR REPLACE INTO confirmation_decisions"
-                    "(client_user_id, conv_id, turn, op_id, approved, source, reason, created_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    "(client_user_id, conv_id, turn, op_id, approved, category, source, reason, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (client_user_id, conv_id, int(turn), str(decision["op_id"]),
-                     1 if decision.get("approved") else 0, source, str(decision.get("reason") or "")[:300], _now()))
+                     int(approved and category == "unconditional_approve"), category, source,
+                     str(decision.get("reason") or "")[:300], _now()))
 
     def confirmation_decision(self, client_user_id: str, conv_id: str, turn: int,
                               op_id: str) -> Optional[Dict[str, Any]]:
@@ -1719,7 +1874,12 @@ class RetailStore:
             row = connection.execute(
                 "SELECT * FROM confirmation_decisions WHERE client_user_id=? AND conv_id=? AND turn=? AND op_id=?",
                 (client_user_id, conv_id, int(turn), op_id)).fetchone()
-        return dict(row) if row else None
+        if not row:
+            return None
+        decision = dict(row)
+        if decision["category"] is None:
+            decision["category"] = "unconditional_approve" if decision["approved"] else "ambiguous"
+        return decision
 
     def write_action(self, client_user_id: str, conv_id: str, tool_name: str, raw_args: Dict[str, Any],
                      user_message: str, *, allow_execute: bool = True) -> Dict[str, Any]:
@@ -1754,13 +1914,35 @@ class RetailStore:
                 new_order, _, preview = apply_write(kind, args, order, user, products)
         except (RetailStoreError, DomainError) as ex:
             return {"success": False, "error": str(ex)}
+        if kind == "return":
+            total = _items_total_cents(order)
+            refund = _to_cents(preview["refund_amount"])
+            preview.update(order_items_total=total / 100,
+                           remaining_item_count=len(order["items"]) - len(args["item_ids"]),
+                           remaining_items_total=(total - refund) / 100)
+        if kind in {"return", "exchange", "modify_items", "modify_payment"}:
+            preview["payment_check"] = _payment_check(args["payment_method_id"], order, user, preview)
         if kind in {"exchange", "modify_items"}:
             preview["new_items"] = []
             for old_id, new_id in zip(args["item_ids"], args["new_item_ids"]):
-                product_id = next(i["product_id"] for i in order["items"] if i["item_id"] == old_id)
-                variant = products[product_id]["variants"][new_id]
-                preview["new_items"].append({"name": products[product_id].get("name"), "item_id": new_id,
-                                             "options": variant.get("options"), "price": variant.get("price")})
+                old = next(i for i in order["items"] if i["item_id"] == old_id)
+                product = products[old["product_id"]]
+                variant = product["variants"][new_id]
+                before, after = old.get("options") or {}, variant.get("options") or {}
+                preview["new_items"].append({
+                    "name": product.get("name"), "item_id": new_id,
+                    "options": variant.get("options"), "price": variant.get("price"),
+                    "old_item_id": old_id, "old_options": before, "same_item_swap": old_id == new_id,
+                    "changed_options": {
+                        key: {"from": before.get(key), "to": after.get(key)}
+                        for key in sorted(before.keys() | after.keys()) if before.get(key) != after.get(key)
+                    },
+                })
+                if kind == "exchange" and old_id == new_id:
+                    preview.setdefault("warnings", []).append(self._t(
+                        f"注意：商品 {old_id} 将换为同款，规格不变。",
+                        f"Note: Item {old_id} will be exchanged for an identical variant with no change in specifications.",
+                    ))
         op_id = f"OP-{uuid.uuid4().hex[:12]}"
         display_text = self._action_display(kind, args, order, user, preview, op_id)
         amount = preview.get("refund_amount")
@@ -1788,14 +1970,10 @@ class RetailStore:
             self._event(connection, client_user_id, conv_id, user_id, f"{self._EVENT_PREFIX[kind]}_prepared",
                         {"args": args, "superseded": [str(r["op_id"]) for r in previous]},
                         order_id=args.get("order_id"), op_id=op_id)
-        return {"success": True, "action_status": "pending_confirmation", "status": "prepared", "op_id": op_id,
-                "kind": kind, "order_id": args.get("order_id"), "display_text": display_text, "preview": preview,
-                "note": self._t(
-                    "尚未执行任何修改。必须把 display_text 原样展示给用户，等待用户在下一条消息明确确认后，"
-                    "再用完全相同的参数调用本工具执行。",
-                    "Nothing has been changed yet. Show display_text exactly to the user, wait for the user's "
-                    "explicit confirmation in a later message, then call this tool again with identical "
-                    "arguments to carry it out.")}
+        return compact_prepare({"success": True, "action_status": "pending_confirmation",
+                                "status": "prepared", "op_id": op_id, "kind": kind,
+                                "order_id": args.get("order_id"), "display_text": display_text,
+                                "preview": preview}, self.language)
 
     def _execute_action(self, client_user_id: str, conv_id: str, kind: str, pending: Dict[str, Any],
                         user_message: str, turn: int) -> Dict[str, Any]:
@@ -1805,7 +1983,8 @@ class RetailStore:
                                                        "Details cannot be carried out in the turn they were prepared.")}
         decision = self.confirmation_decision(client_user_id, conv_id, turn, op_id)
         if decision is not None:
-            approved, reason, scope = bool(decision["approved"]), str(decision["reason"]), str(decision["source"])
+            approved = decision["category"] == "unconditional_approve" and bool(decision["approved"])
+            reason, scope = str(decision["reason"]), str(decision["source"])
         else:
             displayed = [p for p in self.active_pending(client_user_id, conv_id) if p["status"] == "displayed"]
             current = next((p for p in displayed if p["op_id"] == op_id), {**pending, "order_id": pending["order_id"] or ""})
@@ -1820,8 +1999,8 @@ class RetailStore:
                     "error": self._t(f"未获得当前用户的明确确认：{reason}",
                                      f"The current user has not given explicit confirmation: {reason}"),
                     "confirmation_hint": self._t(
-                        f"尚未执行。请先解决疑问或修改详情；如确认按已展示内容办理{target}，请在下一条消息明确回复“确认，按已展示详情办理”。",
-                        f"Nothing was carried out. Resolve any questions or changes first. If you want the displayed "
+                        f"尚未执行。{reason}。请先解决疑问或修改详情；如确认按已展示内容办理{target}，请在下一条消息明确回复“确认，按已展示详情办理”。",
+                        f"Nothing was carried out. {reason}. Resolve any questions or changes first. If you want the displayed "
                         f"details{target} carried out unchanged, reply in a new message: Yes, please proceed as listed.")}
         try:
             with self._tx() as connection:
@@ -1873,6 +2052,8 @@ class RetailStore:
             self._record_rejection(client_user_id, conv_id, str(pending["retail_user_id"]),
                                    pending["order_id"], op_id, str(ex), {"kind": kind, "args": args})
             return {"success": False, "error": str(ex)}
+        self.read_cache.invalidate_after_writes(client_user_id, conv_id, [
+            dict(event_type=self.executed_event(kind), order_id=pending["order_id"])])
         result: Dict[str, Any] = {"success": True, "action_status": "executed", "op_id": op_id, "kind": kind,
                                   "note": self._t("已按确认的详情执行。不代表退款已到账、邮件已发送或仓库已收货。",
                                                   "Carried out as confirmed. This does not mean a refund has arrived, "
@@ -2205,3 +2386,25 @@ def safe_calculate(expression: str, language: str = "zh") -> Dict[str, Any]:
             else "仅用于金额计算；订单金额仍以 get_order_details 为准。"
         ),
     }
+
+
+def compact_prepare(result, language="en"):
+    preview = result["preview"]
+    keys = ("payment_check", "price_difference", "refund_amount", "order_items_total",
+            "remaining_item_count", "remaining_items_total", "warnings", "amount", "payment_method_id")
+    checks = {k: preview[k] for k in keys if k in preview}
+    if "new_items" in preview:
+        fields = ("item_id", "old_item_id", "price", "same_item_swap", "changed_options", "old_options")
+        checks["new_items"] = [{k: item[k] for k in fields if k in item} for item in preview["new_items"]]
+    note = ("Prepared only. Show display_text verbatim. Retry identical args only after later explicit confirmation."
+            if language == "en" else "未执行。原样展示 display_text，等用户后续明确确认后用相同参数执行。")
+    return {**result, "preview": checks, "note": note}
+
+
+def compact_catalog(result):
+    variants = result["product"]["variants"]
+    available = {k: v for k, v in variants.items() if v.get("available") is True}
+    if not available or len(available) == len(variants):
+        return result
+    return {**result, "product": {**result["product"], "variants": available},
+            "unavailable_variants_omitted": "Use include_unavailable=true or get_item_details."}

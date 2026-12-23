@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import sqlite3
 import threading
 import time
 import uuid
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from types import MappingProxyType
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -35,6 +37,37 @@ class LedgerError(RuntimeError):
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+@dataclass(frozen=True)
+class ModelPricing:
+    model: str
+    input_cny_per_mtok: float
+    output_cny_per_mtok: float
+    cache_read_cny_per_mtok: Optional[float] = None
+    settlement_policy: str = "legacy"
+
+    def __post_init__(self):
+        for key in ("input_cny_per_mtok", "output_cny_per_mtok", "cache_read_cny_per_mtok"):
+            price = getattr(self, key)
+            cache = key == "cache_read_cny_per_mtok"
+            if cache and price is None:
+                continue
+            if type(price) not in (int, float) or not math.isfinite(price) or not (
+                0 <= price <= self.input_cny_per_mtok if cache else price > 0
+            ):
+                raise LedgerError(f"Invalid {key}")
+            object.__setattr__(self, key, float(price))
+        if self.settlement_policy == "deepseek_flash_cache_20261024":
+            if (self.model, self.input_cny_per_mtok, self.output_cny_per_mtok) != ("deepseek-flash", 2, 8) or (
+                self.cache_read_cny_per_mtok not in (None, 0.04)
+            ):
+                raise LedgerError("缓存分价策略须固定deepseek-flash及峰时2／8预留上界")
+        elif self.settlement_policy != "legacy":
+            raise LedgerError("未知结算策略")
+
+    def estimate(self, inputs, outputs):
+        return (inputs * self.input_cny_per_mtok + outputs * self.output_cny_per_mtok) / 1_000_000
 
 
 @dataclass(frozen=True)
@@ -61,18 +94,27 @@ class RetailLedger:
         model: str = "",
         *,
         settlement_policy: str = "legacy",
+        pricing_table: Optional[Dict[str, ModelPricing]] = None,
     ):
-        if budget_cny <= 0:
+        if not math.isfinite(budget_cny) or budget_cny <= 0:
             raise LedgerError("预算必须大于 0")
-        if input_price_cny_per_mtok <= 0 or output_price_cny_per_mtok <= 0:
-            raise LedgerError(
-                "真实调用价格必须大于 0；无法核实时不要启动付费运行"
-            )
         self.path = Path(path).expanduser().resolve()
-        if settlement_policy not in {"legacy", "deepseek_flash_cache_20261024"}:
-            raise LedgerError("未知结算策略")
-        if settlement_policy != "legacy" and (model != "deepseek-flash" or input_price_cny_per_mtok != 2 or output_price_cny_per_mtok != 8):
-            raise LedgerError("缓存分价策略须固定deepseek-flash及峰时2／8预留上界")
+        self._primary = ModelPricing(model.strip(), input_price_cny_per_mtok, output_price_cny_per_mtok,
+                                     settlement_policy=settlement_policy)
+        self.pricing_digest = None
+        self._table = None
+        if pricing_table is not None:
+            self._table = MappingProxyType(dict(pricing_table))
+            if not self._table or any(not k or k != p.model for k, p in self._table.items()):
+                raise LedgerError("Invalid pricing table")
+            primary = self._price(model.strip()) if model.strip() else self._primary
+            if (primary.input_cny_per_mtok, primary.output_cny_per_mtok, primary.settlement_policy) != (
+                input_price_cny_per_mtok, output_price_cny_per_mtok, settlement_policy
+            ):
+                raise LedgerError("Primary pricing mismatch")
+            encoded = json.dumps({k: asdict(p) for k, p in self._table.items()},
+                                 sort_keys=True, separators=(",", ":"))
+            self.pricing_digest = hashlib.sha256(encoded.encode()).hexdigest()
         self.settlement_policy = settlement_policy
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
@@ -154,6 +196,7 @@ class RetailLedger:
                     ON entries(status);
                 """
             )
+        with self._tx() as connection:
             meta = {
                 row["key"]: row["value"]
                 for row in connection.execute(
@@ -174,6 +217,8 @@ class RetailLedger:
                     "created_at": _now(),
                     "settlement_policy": self.settlement_policy,
                 }
+                if self.pricing_digest:
+                    values["pricing_digest"] = self.pricing_digest
                 connection.executemany(
                     "INSERT INTO meta(key, value) VALUES (?, ?)",
                     list(values.items()),
@@ -185,13 +230,15 @@ class RetailLedger:
                 }
                 return
 
+            if meta.get("pricing_digest") != self.pricing_digest:
+                raise LedgerError("pricing_digest mismatch")
             stored_budget = float(meta.get("budget_cny", "nan"))
             if meta.get("settlement_policy", "legacy") != self.settlement_policy:
                 raise LedgerError("结算策略不一致，拒绝重用旧账本")
             stored_input = float(meta.get("input_cny_per_mtok", "nan"))
             stored_output = float(meta.get("output_cny_per_mtok", "nan"))
             if (
-                abs(stored_budget - budget) > 1e-12
+                stored_budget != budget
                 or abs(stored_input - input_price) > 1e-12
                 or abs(stored_output - output_price) > 1e-12
             ):
@@ -261,17 +308,15 @@ class RetailLedger:
                 "max_requests": self._turn_max_requests,
             }
 
-    def estimate(
-        self, input_tokens_upper: int, max_tokens: int
-    ) -> float:
-        return (
-            max(0, int(input_tokens_upper))
-            * self._pricing["input_cny_per_mtok"]
-            / 1_000_000
-            + max(0, int(max_tokens))
-            * self._pricing["output_cny_per_mtok"]
-            / 1_000_000
-        )
+    def _price(self, model: str) -> ModelPricing:
+        if self._table is None:
+            return self._primary
+        if model not in self._table:
+            raise LedgerError(f"Unregistered model: {model}")
+        return self._table[model]
+
+    def estimate(self, input_tokens_upper: int, max_tokens: int) -> float:
+        return self._primary.estimate(max(0, int(input_tokens_upper)), max(0, int(max_tokens)))
 
     def reserve(
         self,
@@ -280,7 +325,8 @@ class RetailLedger:
     ) -> RetailReservation:
         input_upper = request_input_upper_tokens(request_kwargs)
         max_tokens = int(request_kwargs.get("max_tokens") or 0)
-        upper = self.estimate(input_upper, max_tokens)
+        model = str(request_kwargs.get("model") or "")
+        upper = self._price(model).estimate(input_upper, max(0, max_tokens))
         payload = json.dumps(
             request_kwargs,
             ensure_ascii=False,
@@ -289,7 +335,6 @@ class RetailLedger:
             default=_json_default,
         ).encode("utf-8")
         request_sha = hashlib.sha256(payload).hexdigest()
-        model = str(request_kwargs.get("model") or "")
 
         with self._lock, self._tx() as connection:
             meta = {
@@ -385,11 +430,12 @@ class RetailLedger:
             return charged
 
         input_total = int(input_main) + int(cache_read) + int(cache_write)
-        actual = (
-            input_total * self._pricing["input_cny_per_mtok"] / 1_000_000
-            + int(output) * self._pricing["output_cny_per_mtok"] / 1_000_000
-        )
-        if self.settlement_policy == "deepseek_flash_cache_20261024":
+        price = self._price(reservation.model)
+        actual = price.estimate(input_total, output)
+        if price.cache_read_cny_per_mtok is not None:
+            actual = (price.estimate(input_main + cache_write, output)
+                      + cache_read * price.cache_read_cny_per_mtok / 1_000_000)
+        if price.settlement_policy == "deepseek_flash_cache_20261024":
             # 按请求发起时刻估价；未知法定节假日仍按工作日高峰上界处理。
             stamp = datetime.fromisoformat(reservation.created_at).astimezone(timezone(timedelta(hours=8)))
             hour = stamp.hour + stamp.minute / 60
@@ -473,7 +519,8 @@ class RetailLedger:
                 " output_tokens=?, input_tokens_main=?, cache_read_tokens=?,"
                 " cache_write_tokens=?, usage_present=?, bound_violation=?,"
                 " latency_ms=?, error=?, settled_at=?"
-                " WHERE request_id=? AND status='reserved'",
+                " WHERE request_id=? AND status='reserved' AND model=? AND reserved_cny=?"
+                " AND input_tokens_upper=? AND max_tokens=? AND created_at=?",
                 (
                     status,
                     float(actual_cny),
@@ -489,7 +536,8 @@ class RetailLedger:
                     round(float(latency_ms), 1),
                     error or None,
                     _now(),
-                    reservation.request_id,
+                    reservation.request_id, reservation.model, reservation.reserved_cny,
+                    reservation.input_tokens_upper, reservation.max_tokens, reservation.created_at,
                 ),
             )
             if updated.rowcount != 1:
@@ -553,6 +601,7 @@ class RetailLedger:
         spent = float(totals["spent"] or 0.0)
         reserved = float(totals["reserved"] or 0.0)
         return {
+            "pricing_digest": self.pricing_digest,
             "ledger_path": str(self.path),
             "run_id": self._run_id,
             "budget_cny": budget,

@@ -14,6 +14,7 @@ import logging
 import re
 from typing import Any, Dict, List, Optional
 
+from agents.retail_state_guard import ACTIVE, analyze_entity_goals, classify_payment_scope
 from memory.task_facts import quoted
 from mcp_tools.retail_domain import WRITE_KINDS
 from mcp_tools.retail_store import normalize_order_id
@@ -21,7 +22,6 @@ from mcp_tools.retail_store import normalize_order_id
 logger = logging.getLogger(__name__)
 
 KINDS = tuple(WRITE_KINDS.values())
-ACTIVE = ("open", "awaiting_confirmation")
 MAX_OPS = 10
 MAX_ACTIVE = 12
 
@@ -36,6 +36,8 @@ _SYSTEM = """You keep the checklist of changes a customer has asked for in a ret
 Given the current checklist, the agent's previous message and the customer's latest message, propose changes caused by the latest message only.
 
 - add: a change the customer asks for: return, exchange, cancel (a pending order), modify_items (a pending order), modify_address (a pending order's shipping address), modify_payment (a pending order), modify_user_address (the account's default address). Use one entry per order and change type. Add it even if details are still missing. Do not add an entry that is already on the checklist.
+- modify_payment is only for independently changing the original payment of a whole pending order.
+Never add it for modify_items or exchange price differences or return refund destinations. Clarify ambiguous scope.
 - drop: the customer no longer wants an earlier entry (they withdraw it, or accept that it cannot be done). When they switch to a different change (for example an exchange instead of a return), drop the old entry and add the new one.
 - link: it has become clear which order an entry refers to; give the entry id and the order id exactly as written in the messages.
 Each add and drop needs "quote": an exact, verbatim substring of the customer's latest message that supports it. Questions, requests for information, and confirmations of details already shown add nothing. If nothing changes, return empty lists.
@@ -56,12 +58,12 @@ def _order_in(order_id: str, texts: List[str]) -> bool:
 
 
 def empty_plan() -> Dict[str, Any]:
-    return {"goals": [], "nudged": []}
+    return {"goals": [], "nudged": [], "dependency_nudged": []}
 
 
 def apply_ops(plan: Dict[str, Any], ops: Dict[str, Any], message: str, previous_reply: str,
               turn: int, after_event_id: int) -> Dict[str, Any]:
-    """在副本上应用增量，返回 {plan, accepted, rejected}；只校验不变量，不做语义判断。"""
+    """在副本上应用增量，返回 {plan, accepted, rejected}；校验不变量与支付作用域。"""
     goals = [dict(g) for g in plan.get("goals") or []]
     by_id = {g["id"]: g for g in goals}
     accepted, rejected = [], []
@@ -93,6 +95,18 @@ def apply_ops(plan: Dict[str, Any], ops: Dict[str, Any], message: str, previous_
             goal = {"id": _goal_id(turn, index, op["kind"]), "turn": turn, "kind": op["kind"],
                     "order_id": order_id or None, "summary": str(op.get("summary") or "")[:160],
                     "quote": str(op["quote"])[:240], "status": "open", "after_event_id": int(after_event_id)}
+            if op["kind"] == "modify_payment":
+                kinds = {g["kind"] for g in goals if g["status"] in ACTIVE
+                         and (g.get("order_id") or "") == order_id}
+                kinds.update(o["kind"] for a, o in items[:MAX_OPS] if a == "add" and isinstance(o, dict)
+                             and o.get("kind") in KINDS and quoted(o.get("quote", ""), message)
+                             and (normalize_order_id(o.get("order_id")) or "") == order_id)
+                scope = classify_payment_scope(op["quote"], goal["summary"], message, kinds)
+                if scope not in {"standalone_order_payment", "ambiguous"}:
+                    rejected.append(dict(action=action, op=op, reason="ancillary_payment_parameter"))
+                    continue
+                goal.update(scope=scope, independent_intent=scope != "ambiguous",
+                            needs_clarification=scope == "ambiguous")
             goals.append(goal)
             by_id[goal["id"]] = goal
         elif action == "drop":
@@ -144,20 +158,36 @@ def refresh(plan: Dict[str, Any], events: List[Dict[str, Any]], pending: List[Di
     return {**plan, "goals": goals}
 
 
+def stop_active_goals(plan, turn, reason="no_progress"):
+    return {**plan, "goals": [
+        dict(g, status="stopped", ended_turn=turn, end_reason=reason) if g["status"] in ACTIVE else dict(g)
+        for g in plan.get("goals") or []
+    ]}
+
+
 def open_goals(plan: Dict[str, Any]) -> List[Dict[str, Any]]:
     nudged = set(plan.get("nudged") or [])
     return [{**g, "nudged": g["id"] in nudged} for g in plan.get("goals") or [] if g["status"] in ACTIVE]
 
 
-def plan_view(plan: Dict[str, Any]) -> Dict[str, Any]:
+def plan_view(plan: Dict[str, Any], orders_by_id=None) -> Dict[str, Any]:
     """状态快照中的清单视图：进度来自业务记录，不由模型声明。"""
-    rows = [{k: g.get(k) for k in ("id", "kind", "order_id", "summary", "status")}
-            for g in plan.get("goals") or [] if g["status"] in ACTIVE + ("done",)]
+    constraints = analyze_entity_goals(plan, orders_by_id)
+    rows = []
+    for goal in plan.get("goals") or []:
+        if goal["status"] not in ACTIVE + ("done",):
+            continue
+        row = {k: goal.get(k) for k in ("id", "kind", "order_id", "summary", "status")}
+        if "scope" in goal:
+            row.update({k: goal.get(k) for k in ("scope", "needs_clarification", "independent_intent")})
+        if goal["status"] in ACTIVE and goal.get("blocked_by_status"):
+            row["blocked_by_status"] = goal["blocked_by_status"]
+        rows.append(row)
     return {"note": "Changes the customer asked for in this conversation. Status comes from the business records "
                     "(done = carried out, awaiting_confirmation = details shown, open = not prepared yet). Work "
                     "through open items one at a time and do not end or transfer while items you can handle remain "
                     "open. This is not authorization.",
-            "items": rows}
+            "items": rows, **({"constraints": constraints} if constraints else {})}
 
 
 def _label(goal: Dict[str, Any], english: bool) -> str:
@@ -201,7 +231,7 @@ def handoff_feedback(goals: List[Dict[str, Any]], english: bool) -> str:
 
 
 async def extract(client: Any, model: str, plan: Dict[str, Any], previous_reply: str, message: str,
-                  max_tokens: int = 500) -> Optional[Dict[str, Any]]:
+                  max_tokens: int = 500, fallback_model: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """调用模型提出清单增量；失败返回 None（本轮不更新清单，不阻断对话）。"""
     from core.llm_utils import extract_text_content
 
@@ -209,23 +239,34 @@ async def extract(client: Any, model: str, plan: Dict[str, Any], previous_reply:
                  for g in plan.get("goals") or [] if g["status"] in ACTIVE]
     payload = {"checklist": checklist, "previous_agent_message": str(previous_reply or "")[-1500:],
                "latest_customer_message": str(message or "")[:3000]}
-    try:
-        response = await client.messages.create(
-            model=model, max_tokens=max_tokens, temperature=0.0, system=_SYSTEM,
-            messages=[{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}])
-        if getattr(response, "stop_reason", "end_turn") != "end_turn":
-            return None
-        text = extract_text_content(response.content)
-        match = re.search(r"\{.*\}", text, re.S)
-        ops = json.loads(match.group(0) if match else text)
-        return ops if isinstance(ops, dict) else None
-    except Exception as ex:
-        from agents.agent_orchestrator import _stop_exception
+    from agents.agent_orchestrator import _stop_exception
+    from agents.retail_routing import record_fallback
 
-        if _stop_exception(ex):
-            raise
-        logger.warning("请求清单抽取失败，本轮不更新: %s", ex)
-        return None
+    models = [model]
+    if fallback_model and fallback_model != model:
+        models.append(fallback_model)
+    for current in models:
+        try:
+            response = await client.messages.create(
+                model=current, max_tokens=max_tokens, temperature=0.0, system=_SYSTEM,
+                messages=[{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}])
+            if getattr(response, "stop_reason", "end_turn") != "end_turn":
+                reason = "stop_reason"
+            else:
+                text = extract_text_content(response.content).strip()
+                match = re.search(r"\{.*\}", text, re.S)
+                ops = json.loads(match.group(0) if match and not text.startswith("[") else text)
+                if isinstance(ops, dict):
+                    return ops
+                reason = "non_dict"
+        except Exception as ex:
+            if _stop_exception(ex):
+                raise
+            reason = "parse_error" if isinstance(ex, ValueError) else type(ex).__name__
+        if current == model and len(models) == 2:
+            record_fallback("plan", model, fallback_model, reason)
+    logger.warning("请求清单抽取失败，本轮不更新: %s", reason)
+    return None
 
 
 __all__ = ["KINDS", "empty_plan", "apply_ops", "refresh", "open_goals", "plan_view", "reminder",
